@@ -10,6 +10,13 @@ const envSchema = z.object({
   // database and Paystack account exist. Routes that need them must
   // check presence and fail loud, never silently.
   DATABASE_URL: z.string().url().optional(),
+  // Signs admin JWTs. Required in production (enforced below); in
+  // development a loud-warning fallback keeps local setup friction-free.
+  JWT_SECRET: z.string().min(32).optional(),
+  // Only read by `npm run seed:admin`, never by the running server.
+  ADMIN_EMAIL: z.email().optional(),
+  ADMIN_PASSWORD: z.string().min(1).optional(),
+  ADMIN_NAME: z.string().min(1).optional(),
   PAYSTACK_SECRET_KEY: z.string().min(1).optional(),
   PAYSTACK_PUBLIC_KEY: z.string().min(1).optional(),
   ARKESEL_API_KEY: z.string().min(1).optional(),
@@ -29,3 +36,18 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 export type Env = z.infer<typeof envSchema>;
+
+if (env.NODE_ENV === 'production' && !env.JWT_SECRET) {
+  throw new Error(
+    'JWT_SECRET is required when NODE_ENV=production (min 32 characters)',
+  );
+}
+
+/**
+ * Secret used to sign admin JWTs. The development fallback is public
+ * knowledge by design (it is in this repo), so it must never sign a
+ * production token; production without JWT_SECRET fails at boot above.
+ */
+export const jwtSecret: string =
+  env.JWT_SECRET ?? 'dev-only-insecure-jwt-secret-do-not-use-in-production';
+export const usingDevJwtSecret = !env.JWT_SECRET;

@@ -21,11 +21,27 @@ database directly.
 
 ## Run locally
 
+You need Postgres. Either use Docker:
+
+```bash
+docker compose up -d   # postgres:16 on localhost:5432, db/user/pass sl_dev
+```
+
+or point `DATABASE_URL` at any local Postgres you already run (create a
+database first, e.g. `createdb sl_dev`).
+
 ```bash
 npm install
-cp .env.example .env   # fill in values; /health works without them
+cp .env.example .env   # defaults match docker-compose; set JWT_SECRET,
+                       # ADMIN_EMAIL and ADMIN_PASSWORD to your own values
+npm run db:migrate     # apply migrations
+npm run seed:admin     # create/update the admin from ADMIN_EMAIL/PASSWORD
 npm run dev            # tsx watch, http://localhost:4000
 ```
+
+`seed:admin` is idempotent: re-running it resets that admin's password.
+`JWT_SECRET` is required in production; in development the server falls
+back to a public dev secret and logs a loud warning.
 
 Other scripts:
 
@@ -37,7 +53,42 @@ npm run db:generate # generate a migration from src/db/schema.ts
 npm run db:migrate  # apply migrations (needs DATABASE_URL)
 ```
 
-Endpoints so far: `GET /` (service name/version), `GET /health`.
+## Endpoints
+
+All errors use one shape: `{ "error": { "code", "message", "details?" } }`.
+Amounts are integer pesewas. Campaign responses look like:
+
+```json
+{
+  "campaign": {
+    "id": "uuid", "slug": "help-ama", "title": "...", "story": "...",
+    "photoUrl": null, "category": null,
+    "targetAmountPesewas": 500000, "raisedAmountPesewas": 0,
+    "contributorCount": 0, "deadline": "2027-01-01T00:00:00.000Z",
+    "status": "active", "createdAt": "...", "updatedAt": "..."
+  }
+}
+```
+
+`raisedAmountPesewas` and `contributorCount` are aggregated live over
+successful contributions, never stored counters.
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| GET | `/health` | - | `{ "status": "ok" }` |
+| POST | `/auth/login` | - | `{ email, password }` -> `{ token, admin }`; rate-limited |
+| GET | `/auth/me` | Bearer | `{ admin }` |
+| GET | `/campaigns` | - | `{ campaigns: [...] }`, active only, newest first |
+| GET | `/campaigns/:slug` | - | `{ campaign }`; 404 unless active |
+| GET | `/admin/campaigns` | Bearer | all statuses, newest first |
+| POST | `/admin/campaigns` | Bearer | 201 `{ campaign }`; slug auto-generated from title |
+| PATCH | `/admin/campaigns/:id` | Bearer | partial update; slug never changes |
+
+Create campaign body: `title` (3-120), `story` (min 20),
+`targetAmountPesewas` (positive integer), `deadline` (ISO datetime, must
+be in the future), optional `status`
+(`draft`|`active`|`paused`|`closed`, default `draft`), `photoUrl`,
+`category`. PATCH accepts any subset of the same fields.
 
 ## Money rules
 
@@ -65,11 +116,19 @@ Endpoints so far: `GET /` (service name/version), `GET /health`.
 
 ```
 src/
-  index.ts        Fastify server, / and /health
-  config/env.ts   Zod-validated environment (fails loud, never logs values)
-  db/schema.ts    Drizzle Postgres schema (core tables)
-  db/index.ts     Lazy database client
-  lib/money.ts    Gross-up formula and fee constants
-drizzle.config.ts Migration config
-.env.example      Required environment variables (placeholders only)
+  index.ts          Fastify server, / and /health
+  config/env.ts     Zod-validated environment (fails loud, never logs values)
+  db/schema.ts      Drizzle Postgres schema (core tables)
+  db/index.ts       Lazy database client
+  lib/money.ts      Gross-up formula and fee constants
+  lib/auth.ts       JWT payload types + authenticate preHandler
+  lib/campaigns.ts  Slug generation, campaign queries + response shape
+  lib/errors.ts     Consistent error shape + handler
+  lib/audit.ts      Best-effort audit_log writes
+  routes/auth.ts    Admin login / me
+  routes/campaigns.ts Public + admin campaign endpoints
+  scripts/seed-admin.ts  npm run seed:admin
+docker-compose.yml  Local Postgres 16 for development
+drizzle.config.ts   Migration config
+.env.example        Required environment variables (placeholders only)
 ```

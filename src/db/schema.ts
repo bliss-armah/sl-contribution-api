@@ -93,6 +93,7 @@ export const campaigns = pgTable(
     title: text('title').notNull(),
     story: text('story').notNull(),
     photoUrl: text('photo_url'),
+    category: text('category'),
     targetPesewas: bigint('target_pesewas', { mode: 'number' }).notNull(),
     currency: text('currency').notNull().default('GHS'),
     status: campaignStatus('status').notNull().default('draft'),

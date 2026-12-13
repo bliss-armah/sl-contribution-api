@@ -1,6 +1,13 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
-import { env } from './config/env.js';
+import jwt from '@fastify/jwt';
+import rateLimit from '@fastify/rate-limit';
+import { env, jwtSecret, usingDevJwtSecret } from './config/env.js';
+import { closeDb } from './db/index.js';
+import { authenticate } from './lib/auth.js';
+import { errorHandler, notFoundHandler } from './lib/errors.js';
+import { authRoutes } from './routes/auth.js';
+import { campaignRoutes } from './routes/campaigns.js';
 
 const SERVICE_NAME = 'sl-contribution-api';
 const SERVICE_VERSION = '0.1.0';
@@ -11,11 +18,28 @@ async function main(): Promise<void> {
       level: env.NODE_ENV === 'production' ? 'info' : 'debug',
       redact: ['req.headers.authorization', 'req.headers.cookie'],
     },
+    // Behind a proxy in production, request.ip should be the client's.
+    trustProxy: env.NODE_ENV === 'production',
   });
+
+  app.setErrorHandler(errorHandler);
+  app.setNotFoundHandler(notFoundHandler);
 
   await app.register(cors, {
     origin: env.CORS_ORIGIN.split(',').map((origin) => origin.trim()),
   });
+
+  if (usingDevJwtSecret) {
+    app.log.warn(
+      'JWT_SECRET is not set: using the public development fallback secret. ' +
+        'Set JWT_SECRET in .env before deploying anywhere.',
+    );
+  }
+  await app.register(jwt, { secret: jwtSecret });
+  app.decorate('authenticate', authenticate);
+
+  // Per-route limits only (login); no global limit yet.
+  await app.register(rateLimit, { global: false });
 
   app.get('/', async () => ({
     service: SERVICE_NAME,
@@ -25,9 +49,13 @@ async function main(): Promise<void> {
 
   app.get('/health', async () => ({ status: 'ok' }));
 
+  await app.register(authRoutes);
+  await app.register(campaignRoutes);
+
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'shutting down');
     await app.close();
+    await closeDb();
     process.exit(0);
   };
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

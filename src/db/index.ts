@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import * as schema from './schema.js';
 
 let db: NodePgDatabase<typeof schema> | undefined;
+let pool: Pool | undefined;
 
 /**
  * Lazy database client. The service boots and serves /health without a
@@ -15,10 +16,19 @@ export function getDb(): NodePgDatabase<typeof schema> {
     throw new Error('DATABASE_URL is not configured');
   }
   if (!db) {
-    const pool = new Pool({ connectionString: env.DATABASE_URL });
+    pool = new Pool({ connectionString: env.DATABASE_URL });
     db = drizzle(pool, { schema });
   }
   return db;
+}
+
+/** For scripts (seed) that must exit cleanly after their work. */
+export async function closeDb(): Promise<void> {
+  if (pool) {
+    await pool.end();
+    pool = undefined;
+    db = undefined;
+  }
 }
 
 export { schema };
