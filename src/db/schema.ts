@@ -3,6 +3,7 @@ import {
   boolean,
   check,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
@@ -132,6 +133,11 @@ export const users = pgTable(
     avatarUrl: text('avatar_url'),
     leaderboardOptOut: boolean('leaderboard_opt_out').notNull().default(false),
     isActive: boolean('is_active').notNull().default(true),
+    // Bumped on password change; user JWTs carry it as the `tv`
+    // claim and authenticateUser rejects a stale tv, so changing a
+    // password revokes every previously issued token (Phase 4
+    // review). Tokens minted before tv existed read as tv=0.
+    tokenVersion: integer('token_version').notNull().default(0),
     ...timestamps,
   },
   (table) => [

@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { getDb } from '../db/index.js';
 import { auditLog } from '../db/schema.js';
+import { resolveClientIp } from './client-ip.js';
 
 /**
  * Best-effort audit trail for admin actions. A failed audit insert is
@@ -25,7 +26,7 @@ export async function writeAudit(
       entityType: entry.entityType,
       entityId: entry.entityId,
       metadata: entry.metadata,
-      ipAddress: request.ip,
+      ipAddress: resolveClientIp(request),
     });
   } catch (error) {
     request.log.error({ err: error, action: entry.action }, 'audit log write failed');
@@ -56,7 +57,7 @@ export async function writeSystemAudit(
       entityType: entry.entityType,
       entityId: entry.entityId,
       metadata: entry.metadata,
-      ipAddress: request.ip,
+      ipAddress: resolveClientIp(request),
     });
   } catch (error) {
     request.log.error({ err: error, action: entry.action }, 'audit log write failed');

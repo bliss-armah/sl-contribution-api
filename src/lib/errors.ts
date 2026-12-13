@@ -115,3 +115,77 @@ export function notFoundHandler(
 ): void {
   void reply.status(404).send(body('NOT_FOUND', 'Not found'));
 }
+
+/**
+ * Log serializer for `err` (Phase 4 review, cheap pre-live). Drizzle
+ * query errors embed the SQL AND its bound params in the message
+ * ("Failed query: ...\nparams: ..."), and pg errors carry a `detail`
+ * with the offending values: logging either raw puts password
+ * hashes, emails and phone numbers into the log stream. This
+ * serializer keeps type, a scrubbed message and (for non-DB errors)
+ * stack, and drops query/params/detail entirely. Argon2 hashes are
+ * scrubbed wherever they appear, and anything after a "params:"
+ * marker is cut. Wired as the pino `err` serializer in index.ts, so
+ * every `{ err }` log call is covered, not just the error handler.
+ */
+function scrubLogText(text: string): string {
+  return text
+    .replace(/\nparams:[\s\S]*$/i, '')
+    .replace(/\$argon2[^\s'"]+/g, '[redacted-hash]');
+}
+
+function isDbError(error: Record<string, unknown>): boolean {
+  if ('query' in error || 'params' in error) return true;
+  // pg driver errors: 5-char SQLSTATE code plus severity/detail.
+  if (
+    typeof error.code === 'string' &&
+    /^[0-9A-Z]{5}$/.test(error.code) &&
+    ('severity' in error || 'detail' in error || 'constraint' in error)
+  ) {
+    return true;
+  }
+  const cause = error.cause;
+  return (
+    typeof cause === 'object' &&
+    cause !== null &&
+    isDbError(cause as Record<string, unknown>)
+  );
+}
+
+export function errLogSerializer(error: unknown): {
+  type: string;
+  message: string;
+  stack: string;
+  code?: string;
+} {
+  if (typeof error !== 'object' || error === null) {
+    return { type: 'Error', message: scrubLogText(String(error)), stack: '' };
+  }
+  const record = error as Record<string, unknown>;
+  const name =
+    typeof record.name === 'string' ? record.name : 'Error';
+  if (isDbError(record)) {
+    const cause =
+      typeof record.cause === 'object' && record.cause !== null
+        ? (record.cause as Record<string, unknown>)
+        : undefined;
+    const code =
+      typeof record.code === 'string'
+        ? record.code
+        : typeof cause?.code === 'string'
+          ? cause.code
+          : undefined;
+    // No message, no stack: both can embed the query and its params.
+    return {
+      type: name,
+      message: 'Database query failed (query and params withheld from logs)',
+      stack: '',
+      ...(code ? { code } : {}),
+    };
+  }
+  const message =
+    typeof record.message === 'string' ? record.message : 'Unknown error';
+  const stack =
+    typeof record.stack === 'string' ? scrubLogText(record.stack) : '';
+  return { type: name, message: scrubLogText(message), stack };
+}

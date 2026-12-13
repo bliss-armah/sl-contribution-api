@@ -19,6 +19,14 @@ export interface TokenPayload {
   sub: string; // admin id or user id, per role
   email: string;
   role: 'admin' | 'user';
+  /**
+   * User tokens only: users.token_version at issue time. Password
+   * change increments the column, so every older token fails the tv
+   * check in authenticateUser / resolveOptionalUserId. A missing tv
+   * (token minted before this claim existed) reads as 0, matching
+   * the column default; it dies at the first password change.
+   */
+  tv?: number;
 }
 
 /** @deprecated name kept for importers; shape is TokenPayload. */
@@ -37,6 +45,7 @@ export interface AuthenticatedUser {
   username: string;
   avatarUrl: string | null;
   leaderboardOptOut: boolean;
+  tokenVersion: number;
   createdAt: Date;
 }
 
@@ -136,12 +145,17 @@ export async function authenticateUser(
       avatarUrl: users.avatarUrl,
       leaderboardOptOut: users.leaderboardOptOut,
       isActive: users.isActive,
+      tokenVersion: users.tokenVersion,
       createdAt: users.createdAt,
     })
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
-  if (!user || !user.isActive) {
+  if (
+    !user ||
+    !user.isActive ||
+    (request.user.tv ?? 0) !== user.tokenVersion
+  ) {
     throw unauthorized('Invalid or expired token');
   }
   request.appUser = {
@@ -151,6 +165,7 @@ export async function authenticateUser(
     username: user.username,
     avatarUrl: user.avatarUrl,
     leaderboardOptOut: user.leaderboardOptOut,
+    tokenVersion: user.tokenVersion,
     createdAt: user.createdAt,
   };
 }
@@ -182,11 +197,19 @@ export async function resolveOptionalUserId(
   }
   try {
     const [user] = await getDb()
-      .select({ id: users.id, isActive: users.isActive })
+      .select({
+        id: users.id,
+        isActive: users.isActive,
+        tokenVersion: users.tokenVersion,
+      })
       .from(users)
       .where(eq(users.id, payload.sub))
       .limit(1);
-    return user && user.isActive ? user.id : null;
+    // A revoked (pre-password-change) token contributes as guest,
+    // exactly like an expired one: never blocks payment.
+    return user && user.isActive && (payload.tv ?? 0) === user.tokenVersion
+      ? user.id
+      : null;
   } catch {
     // A DB hiccup here must not block a guest contribution; the
     // contribution insert itself will fail loudly if the DB is down.

@@ -84,9 +84,9 @@ successful contributions, never stored counters.
 | POST | `/users/register` | - | `{ email, password (>=8), displayName }` -> 201 `{ token, user }`; username auto-generated; duplicate email 409 `EMAIL_TAKEN`; rate-limited |
 | POST | `/users/login` | - | `{ email, password }` -> `{ token, user }`; generic 401, no enumeration; rate-limited |
 | GET/PATCH | `/users/me` | User Bearer | `{ user }`; PATCH `{ displayName?, username?, leaderboardOptOut? }`, username `^[a-z0-9_]{3,30}$`, collision 409 `USERNAME_TAKEN` |
-| POST | `/users/me/password` | User Bearer | `{ currentPassword, newPassword }` -> `{ success: true }` |
+| POST | `/users/me/password` | User Bearer | `{ currentPassword, newPassword }` -> `{ success: true, token }`; bumps `token_version`, revoking all older tokens, UI rotates its cookie to the returned token |
 | POST/DELETE | `/users/me/avatar` | User Bearer | multipart single file (JPEG/PNG/WebP by magic bytes, max 2 MB, metadata stripped) -> `{ user }`; DELETE clears it |
-| GET | `/uploads/avatars/:file` | - | Avatar bytes, `nosniff`, immutable cache |
+| GET | `/uploads/avatars/:file` | - | Avatar bytes, `nosniff`, CSP `default-src 'none'; sandbox`, `max-age=86400` cache |
 | POST | `/users/me/claim` | User Bearer | `{ reference, phone }` claims a successful unclaimed guest contribution; one generic error for every mismatch; rate-limited, audit-logged |
 | GET | `/users/me/contributions` | User Bearer | Own contributions, paginated (`limit`/`offset`, `total`) |
 | GET | `/users/me/stats` | User Bearer | `{ totalGivenPesewas, contributionCount, campaignsSupported, memberSince, badges }` (successful, anonymous included) |
@@ -119,7 +119,16 @@ Contribute body: `amountPesewas` (intended amount, integer, 100 to
 `Idempotency-Key` header (8-200 chars) per attempt: replaying it returns
 the same contribution and checkout URL without a second charge. Response
 201: `{ reference, authorizationUrl, amountPesewas, chargedPesewas,
-processingPesewas }` where charged is the grossed-up amount. Redirect the
+processingPesewas, linkedToAccount }` where charged is the grossed-up
+amount and `linkedToAccount` says whether the gift landed in the
+contributor's account (valid user token, or linked on replay) or
+went in as guest. Replay is bound to amount + email + phone +
+anonymous: any difference is 409 `IDEMPOTENCY_KEY_CONFLICT`. A
+guest-created contribution replayed by a signed-in user with
+identical details is linked to that user (`linkedToAccount: true`);
+a contribution already linked to an account only replays to that
+same account, a different user or a guest replay gets the generic
+409 and never the checkout URL. Redirect the
 contributor to `authorizationUrl`; Paystack returns them to
 `PUBLIC_UI_URL/contribute/callback`, where the UI polls the status
 endpoint. Non-active campaigns 404; an active campaign past its deadline
@@ -245,12 +254,30 @@ the IP limit; the phone limit is the tighter control.
 
 **Config guards.** Boot fails loud (field names only, never values) on:
 production with a non-`sk_live_` Paystack secret, a live secret outside
-production, non-https `PUBLIC_UI_URL` in production, or
+production, non-https `PUBLIC_UI_URL` in production,
 `PAYSTACK_API_BASE_URL` outside the allowlist (`https://api.paystack.co`,
-plus localhost mocks outside production only). The secret key is sent as
-a Bearer token to that origin, so it must never point anywhere else.
+plus localhost mocks outside production only), a missing
+`UI_PROXY_SECRET` in production, or a `UI_PROXY_SECRET` under 32
+characters. The secret key is sent as a Bearer token to that origin, so
+it must never point anywhere else.
 `TRUST_PROXY` defaults to false: `X-Forwarded-For` only decides
 `request.ip` when it is set true behind a real proxy.
+
+**Trusted UI proxy (rate-limit identity).** The UI calls this API
+server-side, so socket IPs would collapse every visitor into one
+rate-limit bucket. The UI server must send `x-sl-ui-secret:
+<UI_PROXY_SECRET>` and `x-sl-client-ip: <visitor IP>` on proxied
+requests; with a timing-safe secret match and a valid client IP, that
+IP keys the register/login/password/claim/avatar and contribute rate
+limits (and audit-log IPs), taking precedence over `TRUST_PROXY`.
+Without a matching secret the headers are ignored: forwarded headers
+are never trusted on their own. `UI_PROXY_SECRET` is optional in
+development, required in production (min 32 chars), same value in the
+UI server's env, never exposed to browsers. Login failures are also
+throttled per normalized email (10 failed / 15 min, then generic 429;
+success clears; unknown emails count too, so no enumeration), and
+claim/password failures per user the same way. All in-memory/per-process
+in v1, like the other limiters.
 
 **Disputes.** `charge.dispute.create`/`.resolve` webhooks are recorded
 in `disputes` and audit-logged. A dispute never auto-reverses the
@@ -275,8 +302,21 @@ admin tokens now carry `role: "admin"`. The two roles are never
 interchangeable, and a role-less token (minted before Phase 4) is
 rejected by both guards, so deploying Phase 4 logs existing admins out
 once. Disabling a user (`users.is_active = false`) cuts their token on
-the next request. Password change does not revoke already-issued
-tokens (no revocation list in v1); disabling the account does.
+the next request. User tokens carry a `tv` claim (`users.token_version`,
+default 0; a missing `tv` reads as 0): password change increments the
+column in the same update, so every previously issued token is revoked
+on its next request, and the response `{ success: true, token }`
+carries a fresh token for the UI to rotate its cookie to. Username,
+display-name, leaderboard-opt-out, avatar and password changes are
+audit-logged. Display names and usernames that impersonate the
+platform are rejected: normalized (accents/leetspeak folded,
+non-alphanumerics and trailing digits stripped) names containing
+`starlegends`, `admin`, `support`, `official`, `moderator`,
+`sprintelex` or `paystack`, or equalling a reserved route word, are
+blocked for both fields; bidi/zero-width control characters in a
+display name are rejected outright. An auto-generated username from a
+reserved display name falls back to `user_<random>`, never a
+platform-looking slug.
 Campaign creation stays admin-only: an account is a personal space,
 not an organizer account.
 
@@ -284,8 +324,12 @@ not an organizer account.
 accepts an optional user Bearer token: a valid one links the
 contribution (`contributions.user_id`); no token, an invalid/expired
 token, an admin token or a disabled user all contribute as guest. It
-never blocks payment. (An idempotency-key replay returns the original
-contribution as first created; claim it afterwards if it was guest.)
+never blocks payment. Creation and replay responses carry
+`linkedToAccount`. An idempotency-key replay by a signed-in user of
+their identical guest-created attempt links it to their account; a
+replay of an account-linked contribution by anyone else (or as guest)
+is a generic 409 with no checkout URL. Claim remains for past
+successful guest gifts.
 Past guest gifts are claimed with `POST /users/me/claim`
 `{ reference, phone }`: the contribution must be successful, unclaimed,
 and the phone must match the stored (normalized) number. Every failure
@@ -321,7 +365,9 @@ declared type), max 2 MB (413 over, 415 wrong type). EXIF/GPS/XMP/text
 metadata is stripped before storage. Files live under
 `<UPLOADS_DIR>/avatars/` (default `uploads/avatars/`, gitignored) with
 random names and are served by `GET /uploads/avatars/:file` with the
-correct content type, `nosniff` and immutable caching; replacing or
+correct content type, `nosniff`, CSP `default-src 'none'; sandbox` and
+`Cache-Control: public, max-age=86400` (not immutable, so a bad upload
+stays retractable); replacing or
 deleting an avatar deletes the old file. `avatarUrl` values are API
 paths (`/uploads/avatars/<file>`); the UI prefixes the API origin.
 **Production note:** local disk is a single-instance store. Before
@@ -371,7 +417,8 @@ src/
   lib/settings.ts    Platform settings / kill switch
   lib/pagination.ts  Bounded limit/offset parsing
   lib/pii.ts         Phone/email masking for admin lists
-  lib/rate-limit.ts  In-memory per-phone contribute limiter
+  lib/rate-limit.ts  In-memory per-phone limiter + per-account failure throttle
+  lib/client-ip.ts   Trusted-UI client-IP resolution for rate limits/audit
   lib/auth.ts       Role-separated JWT guards (admin/user) + optional-user resolve
   lib/users.ts      User shapes, username slugs, badges, stats, leaderboards
   lib/avatars.ts    Avatar magic-byte sniff, metadata strip, disk storage

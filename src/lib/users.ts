@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { getDb } from '../db/index.js';
 import { contributions, users, type User } from '../db/schema.js';
@@ -69,11 +70,116 @@ export const RESERVED_USERNAMES = new Set([
 ]);
 
 /**
+ * Impersonation guard (Phase 4 review, must-fix 4). A name is
+ * normalized before checking: accents folded, lowercased, common
+ * leetspeak folded (0->o, 1->i, 3->e, 4->a, 5->s, 7->t, @->a, $->s),
+ * every non-alphanumeric stripped, trailing digits stripped. So
+ * "Star Legends", "star_legends99", "ST4RL3GENDS" and
+ * "official-support" all normalize onto a blocked term. A name is
+ * blocked when its normalized form CONTAINS a blocked term (not just
+ * equals it). Usernames additionally may not equal a reserved route
+ * word (normalized, so "login1" is out too); display names may use
+ * route words ("Leaderboard" the person is fine, their auto-slug
+ * just falls back to user_<random>). This deliberately
+ * over-blocks ("Supportive Sam" contains "support"): on a money
+ * platform a false positive costs a rename, a false negative costs
+ * a contributor sending money to a fake "Star Legends Official".
+ */
+export const IMPERSONATION_TERMS = [
+  'starlegends',
+  'admin',
+  'support',
+  'official',
+  'moderator',
+  'sprintelex',
+  'paystack',
+] as const;
+
+const LEET_FOLD: Record<string, string> = {
+  '0': 'o',
+  '1': 'i',
+  '3': 'e',
+  '4': 'a',
+  '5': 's',
+  '7': 't',
+  '@': 'a',
+  $: 's',
+};
+
+export function normalizeForReservedCheck(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9@$]+/g, '')
+    .replace(/\d+$/g, '')
+    .replace(/[013457@$]/g, (ch) => LEET_FOLD[ch] ?? ch)
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/**
+ * Both fold orders, because each alone misses a variant: stripping
+ * trailing digits first catches "login1"/"admin123" (leet-first
+ * turns them into "logini"/"admini2e"), leet-first catches a
+ * trailing leet digit that is part of the word ("off1cial" is
+ * internal either way; "suppor7" needs the 7 folded to t before the
+ * trailing-digit strip would eat it).
+ */
+function normalizedVariants(value: string): string[] {
+  const base = value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const stripFirst = normalizeForReservedCheck(value);
+  const leetFirst = base
+    .replace(/[013457@$]/g, (ch) => LEET_FOLD[ch] ?? ch)
+    .replace(/[^a-z0-9]+/g, '')
+    .replace(/\d+$/g, '');
+  return [...new Set([stripFirst, leetFirst])];
+}
+
+/** True when a name impersonates the platform (display names + usernames). */
+export function isImpersonatingName(value: string): boolean {
+  return normalizedVariants(value).some((normalized) =>
+    IMPERSONATION_TERMS.some((term) => normalized.includes(term)),
+  );
+}
+
+/** True when a username is unassignable: reserved route word or impersonating. */
+export function isReservedUsername(value: string): boolean {
+  if (
+    normalizedVariants(value).some((normalized) =>
+      RESERVED_USERNAMES.has(normalized),
+    )
+  ) {
+    return true;
+  }
+  return isImpersonatingName(value);
+}
+
+/**
+ * Bidi overrides / zero-width / other invisible format characters in
+ * a display name are a spoofing tool (rendered name != checked name,
+ * e.g. an RTL override flipping "official" into a trusted-looking
+ * string). They are rejected outright, never silently stripped.
+ * Covers C0/C1 controls, soft hyphen, zero-width space/joiners,
+ * bidi marks and embeddings/overrides/isolates, word joiner and BOM.
+ */
+export const INVISIBLE_FORMAT_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+
+/**
  * "Ama Serwaa!" -> "ama_serwaa". Accents are folded (NFKD + strip
  * combining marks), anything outside [a-z0-9] becomes "_", runs of "_"
  * collapse, edges are trimmed. Too-short results are padded with
  * "_user" (or fall back to "user") so the slug always satisfies
  * ^[a-z0-9_]{3,30}$; long results are truncated to 30.
+ *
+ * A slug that is reserved or impersonating (display name
+ * "Leaderboard", or defense-in-depth if a blocked display name ever
+ * reaches here) falls back to user_<random suffix>: never
+ * "star_legends", never "leaderboard_user", nothing that reads as
+ * the platform. The collision loop in register suffixes further.
  */
 export function usernameSlug(displayName: string): string {
   const folded = displayName
@@ -87,8 +193,8 @@ export function usernameSlug(displayName: string): string {
   if (slug.length < 3) {
     slug = slug ? `${slug}_user` : 'user';
   }
-  if (RESERVED_USERNAMES.has(slug)) {
-    slug = `${slug.slice(0, 25)}_user`;
+  if (isReservedUsername(slug)) {
+    slug = `user_${randomBytes(4).toString('hex')}`;
   }
   return slug;
 }

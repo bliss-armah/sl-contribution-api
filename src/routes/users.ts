@@ -20,12 +20,20 @@ import {
   notFound,
   unauthorized,
 } from '../lib/errors.js';
+import { rateLimitKey } from '../lib/client-ip.js';
 import { parsePagination } from '../lib/pagination.js';
 import {
+  clearFailures,
+  isFailureThrottled,
+  recordFailure,
+} from '../lib/rate-limit.js';
+import {
   computeBadges,
+  INVISIBLE_FORMAT_RE,
+  isImpersonatingName,
+  isReservedUsername,
   leaderboard,
   publicUserTotals,
-  RESERVED_USERNAMES,
   toPrivateUser,
   USERNAME_RE,
   usernameCandidate,
@@ -53,10 +61,31 @@ import {
  *   the endpoint is not an oracle for which references exist, which
  *   phone paid, or whether a gift was already claimed.
  * - No public response in this file contains an email or a phone.
+ * - Rate limits key on the resolved client IP (trusted-UI headers,
+ *   lib/client-ip.ts), and login/claim/password failures are also
+ *   throttled per account. Display names/usernames that impersonate
+ *   the platform are rejected (lib/users.ts). Password change bumps
+ *   users.token_version, revoking older tokens, and returns a fresh
+ *   token for the UI to rotate its cookie to.
  */
 
 const USER_TOKEN_TTL = '7d';
-const AUTH_RATE_LIMIT = { max: 10, timeWindow: '15 minutes' } as const;
+const AUTH_RATE_LIMIT = {
+  max: 10,
+  timeWindow: '15 minutes',
+  keyGenerator: rateLimitKey,
+} as const;
+// Per-account failure throttle: 10 failures / 15 min, then generic
+// 429 until the window passes. Keyed by normalized email (login) or
+// user id (claim/password), recorded for unknown emails too.
+const FAILURE_MAX = 10;
+const FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const throttled = (): ApiError =>
+  new ApiError(
+    429,
+    'RATE_LIMITED',
+    'Too many requests, please try again later',
+  );
 
 // Verified against when the email does not exist, so response timing
 // does not reveal whether an account exists. Same dummy as admin
@@ -70,7 +99,17 @@ const emailInput = z
   .toLowerCase()
   .pipe(z.email().max(254));
 const passwordInput = z.string().min(8).max(200);
-const displayNameInput = z.string().trim().min(1).max(80);
+const displayNameInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .refine((value) => !INVISIBLE_FORMAT_RE.test(value), {
+    message: 'displayName must not contain invisible or bidi control characters',
+  })
+  .refine((value) => !isImpersonatingName(value), {
+    message: 'That display name is not available',
+  });
 
 const registerBody = z.object({
   email: emailInput,
@@ -171,7 +210,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
             .returning();
           if (!created) throw new Error('user insert returned no row');
           const token = app.jwt.sign(
-            { sub: created.id, email: created.email, role: 'user' },
+            {
+              sub: created.id,
+              email: created.email,
+              role: 'user',
+              tv: created.tokenVersion,
+            },
             { expiresIn: USER_TOKEN_TTL },
           );
           return reply
@@ -215,6 +259,10 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     { config: { rateLimit: AUTH_RATE_LIMIT } },
     async (request) => {
       const input = loginBody.parse(request.body);
+      const throttleKey = `login:${input.email}`;
+      if (isFailureThrottled(throttleKey, FAILURE_MAX, FAILURE_WINDOW_MS)) {
+        throw throttled();
+      }
       const [user] = await getDb()
         .select()
         .from(users)
@@ -226,10 +274,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       // One generic message for unknown email, wrong password and
       // disabled accounts: no enumeration.
       if (!user || !user.isActive || !passwordOk) {
+        recordFailure(throttleKey, FAILURE_WINDOW_MS);
         throw unauthorized('Invalid email or password');
       }
+      clearFailures(throttleKey);
       const token = app.jwt.sign(
-        { sub: user.id, email: user.email, role: 'user' },
+        { sub: user.id, email: user.email, role: 'user', tv: user.tokenVersion },
         { expiresIn: USER_TOKEN_TTL },
       );
       return { token, user: toPrivateUser(user) };
@@ -256,10 +306,11 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       const input = patchMeBody.parse(request.body);
       if (
         input.username !== undefined &&
-        RESERVED_USERNAMES.has(input.username)
+isReservedUsername(input.username)
       ) {
         throw badRequest('That username is not available');
       }
+      const before = request.appUser!;
       try {
         const [updated] = await getDb()
           .update(users)
@@ -278,6 +329,51 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
           .where(eq(users.id, request.appUser!.id))
           .returning();
         if (!updated) throw unauthorized('Invalid or expired token');
+        // Audit identity changes (username/display are public, the
+        // opt-out flag is a boolean: no PII in metadata). Only fields
+        // that actually changed get an entry.
+        const changes: Array<{
+          action: string;
+          metadata: Record<string, unknown>;
+        }> = [];
+        if (updated.username !== before.username) {
+          changes.push({
+            action: 'user.username_change',
+            metadata: {
+              userId: updated.id,
+              from: before.username,
+              to: updated.username,
+            },
+          });
+        }
+        if (updated.displayName !== before.displayName) {
+          changes.push({
+            action: 'user.display_name_change',
+            metadata: {
+              userId: updated.id,
+              from: before.displayName,
+              to: updated.displayName,
+            },
+          });
+        }
+        if (updated.leaderboardOptOut !== before.leaderboardOptOut) {
+          changes.push({
+            action: 'user.leaderboard_opt_out_change',
+            metadata: {
+              userId: updated.id,
+              from: before.leaderboardOptOut,
+              to: updated.leaderboardOptOut,
+            },
+          });
+        }
+        for (const change of changes) {
+          await writeSystemAudit(request, {
+            action: change.action,
+            entityType: 'user',
+            entityId: updated.id,
+            metadata: change.metadata,
+          });
+        }
         return { user: toPrivateUser(updated) };
       } catch (error) {
         const constraint = uniqueViolationConstraint(error);
@@ -297,6 +393,10 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     },
     async (request) => {
       const input = passwordBody.parse(request.body);
+      const throttleKey = `password:${request.appUser!.id}`;
+      if (isFailureThrottled(throttleKey, FAILURE_MAX, FAILURE_WINDOW_MS)) {
+        throw throttled();
+      }
       const user = await findUserById(request.appUser!.id);
       if (!user || !user.isActive) {
         throw unauthorized('Invalid or expired token');
@@ -305,22 +405,44 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
         .verify(user.passwordHash, input.currentPassword)
         .catch(() => false);
       if (!currentOk) {
+        recordFailure(throttleKey, FAILURE_WINDOW_MS);
         throw unauthorized('Current password is incorrect');
       }
       if (input.newPassword === input.currentPassword) {
         throw badRequest('New password must differ from the current password');
       }
-      await getDb()
+      // Bump token_version in the same UPDATE: every token issued
+      // before this change (including the one that authorized it)
+      // fails the tv check from the next request on.
+      const [updated] = await getDb()
         .update(users)
         .set({
           passwordHash: await argon2.hash(input.newPassword),
+          tokenVersion: sql`${users.tokenVersion} + 1`,
           updatedAt: new Date(),
         })
-        .where(eq(users.id, user.id));
-      // Note: previously issued tokens stay valid until expiry (7d);
-      // there is no token-revocation list in v1. Disabling the
-      // account (is_active=false) cuts every token immediately.
-      return { success: true };
+        .where(eq(users.id, user.id))
+        .returning();
+      if (!updated) throw unauthorized('Invalid or expired token');
+      clearFailures(throttleKey);
+      await writeSystemAudit(request, {
+        action: 'user.password_change',
+        entityType: 'user',
+        entityId: user.id,
+        metadata: { userId: user.id },
+      });
+      // Fresh token at the new tv so the UI can rotate its cookie
+      // without logging the user out of the session they just proved.
+      const token = app.jwt.sign(
+        {
+          sub: updated.id,
+          email: updated.email,
+          role: 'user',
+          tv: updated.tokenVersion,
+        },
+        { expiresIn: USER_TOKEN_TTL },
+      );
+      return { success: true, token };
     },
   );
 
@@ -329,7 +451,9 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     '/users/me/avatar',
     {
       preHandler: [app.authenticateUser],
-      config: { rateLimit: { max: 20, timeWindow: '1 hour' } },
+      config: {
+        rateLimit: { max: 20, timeWindow: '1 hour', keyGenerator: rateLimitKey },
+      },
     },
     async (request) => {
       if (!request.isMultipart()) {
@@ -372,6 +496,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
         if (previous && previous !== avatarUrl) {
           await deleteAvatarFile(previous);
         }
+        await writeSystemAudit(request, {
+          action: 'user.avatar_update',
+          entityType: 'user',
+          entityId: updated.id,
+          metadata: { userId: updated.id },
+        });
         return { user: toPrivateUser(updated) };
       } catch (error) {
         await deleteAvatarFile(avatarUrl);
@@ -392,6 +522,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
         .returning();
       if (!updated) throw unauthorized('Invalid or expired token');
       await deleteAvatarFile(previous);
+      await writeSystemAudit(request, {
+        action: 'user.avatar_delete',
+        entityType: 'user',
+        entityId: updated.id,
+        metadata: { userId: updated.id },
+      });
       return { user: toPrivateUser(updated) };
     },
   );
@@ -406,9 +542,14 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       .header('Content-Type', avatar.contentType)
       .header('X-Content-Type-Options', 'nosniff')
       .header('Content-Disposition', 'inline')
-      // Filenames are random per upload and never reused, so the
-      // bytes at a URL never change: cache hard.
-      .header('Cache-Control', 'public, max-age=31536000, immutable')
+      // User-uploaded bytes on the API origin: if a polyglot ever
+      // slips past the magic-byte sniff + metadata strip, it must
+      // not execute as a document here.
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      // Filenames are random per upload and never reused, but a
+      // year-long immutable cache makes a bad upload unretractable;
+      // a day is plenty for an avatar.
+      .header('Cache-Control', 'public, max-age=86400')
       .send(avatar.buffer);
   });
 
@@ -417,18 +558,30 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     '/users/me/claim',
     {
       preHandler: [app.authenticateUser],
-      config: { rateLimit: { max: 10, timeWindow: '15 minutes' } },
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '15 minutes',
+          keyGenerator: rateLimitKey,
+        },
+      },
     },
     async (request) => {
       const input = claimBody.parse(request.body);
+      const throttleKey = `claim:${request.appUser!.id}`;
+      if (isFailureThrottled(throttleKey, FAILURE_MAX, FAILURE_WINDOW_MS)) {
+        throw throttled();
+      }
       // One generic failure for: unknown reference, not successful,
       // already claimed (by anyone, including the caller), phone
       // mismatch. The endpoint must not become an oracle that tells
       // an attacker which references exist or which phone paid.
-      const generic = () =>
-        badRequest(
+      const generic = () => {
+        recordFailure(throttleKey, FAILURE_WINDOW_MS);
+        return badRequest(
           'That contribution could not be claimed. Check the reference and phone number and try again.',
         );
+      };
       const [contribution] = await getDb()
         .select()
         .from(contributions)
@@ -458,6 +611,7 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
         )
         .returning();
       if (!claimed) throw generic();
+      clearFailures(throttleKey);
 
       // Audit with no phone/email in metadata: who claimed which
       // reference is enough for an admin to investigate a dispute.

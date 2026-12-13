@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, isNull } from 'drizzle-orm';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { env } from '../config/env.js';
@@ -11,6 +11,7 @@ import {
   type Contribution,
 } from '../db/schema.js';
 import { writeAudit } from '../lib/audit.js';
+import { rateLimitKey } from '../lib/client-ip.js';
 import { resolveOptionalUserId } from '../lib/auth.js';
 import { adminContributions } from '../lib/contributions.js';
 import {
@@ -115,6 +116,10 @@ function creationResponse(row: ContributionWithCheckout) {
     amountPesewas,
     chargedPesewas,
     processingPesewas: chargedPesewas - amountPesewas,
+    // Phase 4 review: the UI must be able to tell the contributor
+    // whether this gift landed in their personal space (valid user
+    // token at creation, or linked on replay) or went in as guest.
+    linkedToAccount: row.contribution.userId !== null,
   };
 }
 
@@ -129,6 +134,7 @@ async function replayExisting(
   idempotencyKey: string,
   input: CreateContributionInput,
   reply: FastifyReply,
+  userId: string | null,
 ): Promise<FastifyReply> {
   const deadline = Date.now() + 5_000;
   for (;;) {
@@ -141,16 +147,67 @@ async function replayExisting(
       );
     }
     const { contribution } = existing;
+    // The key is bound to the full attempt identity: amount, email,
+    // phone and anonymous flag. Any difference is a conflict, never
+    // a silent replay of someone else's attempt.
     if (
       Number(contribution.amountPesewas) !== input.amountPesewas ||
-      contribution.contributorEmail !== input.email
+      contribution.contributorEmail !== input.email ||
+      contribution.contributorPhone !== input.phone ||
+      contribution.isAnonymous !== input.anonymous
     ) {
       throw conflict(
         'IDEMPOTENCY_KEY_CONFLICT',
         'Idempotency-Key was already used with different contribution details',
       );
     }
+    // Ownership (Phase 4 review): a contribution already linked to
+    // an account only replays to that same account. A different
+    // signed-in user, or a guest (no/invalid/expired token), gets a
+    // generic 409 and never the checkout URL: the URL is bearer-like
+    // and knowing the key + email + phone must not hand it over.
+    // The original contributor whose token merely expired signs in
+    // again and replays, or starts a fresh attempt with a fresh key
+    // (nothing is charged until a checkout is actually paid).
+    if (contribution.userId !== null && contribution.userId !== userId) {
+      throw conflict(
+        'IDEMPOTENCY_KEY_CONFLICT',
+        'Idempotency-Key was already used with different contribution details',
+      );
+    }
     if (existing.authorizationUrl) {
+      // Guest-created, now replayed by a signed-in user with the
+      // identical attempt details: link it atomically (the WHERE
+      // re-checks unclaimed, so a racing claim/link wins cleanly)
+      // and report linkedToAccount true. Losing that race to a
+      // different account is the generic conflict above.
+      if (contribution.userId === null && userId !== null) {
+        const [linked] = await getDb()
+          .update(contributions)
+          .set({ userId, updatedAt: new Date() })
+          .where(
+            and(
+              eq(contributions.id, contribution.id),
+              isNull(contributions.userId),
+            ),
+          )
+          .returning();
+        if (linked) {
+          existing.contribution = linked;
+        } else {
+          // Lost the race: re-read who owns it now. Same user (a
+          // concurrent replay of our own) still replays; anyone else
+          // is the generic conflict, with no checkout URL.
+          const current = await findByIdempotencyKey(idempotencyKey);
+          if (!current || current.contribution.userId !== userId) {
+            throw conflict(
+              'IDEMPOTENCY_KEY_CONFLICT',
+              'Idempotency-Key was already used with different contribution details',
+            );
+          }
+          existing.contribution = current.contribution;
+        }
+      }
       return reply.status(201).send(creationResponse(existing));
     }
     if (
@@ -225,6 +282,7 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
         rateLimit: {
           max: env.CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR,
           timeWindow: '1 hour',
+          keyGenerator: rateLimitKey,
         },
       },
     },
@@ -284,6 +342,14 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
+      // Optional account linking (Phase 4): a valid role "user"
+      // token links the contribution to that account. No token, an
+      // invalid/expired/revoked token, an admin token, or a disabled
+      // user all mean guest. This never blocks payment. Resolved
+      // before the idempotency replay so replay ownership/linking
+      // can use it (see replayExisting).
+      const userId = await resolveOptionalUserId(app, request);
+
       const headerKey = request.headers['idempotency-key'];
       let idempotencyKey: string;
       if (headerKey !== undefined) {
@@ -302,16 +368,12 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
         // across campaigns without colliding.
         idempotencyKey = `${campaign.id}:${headerKey.trim()}`;
         const existing = await findByIdempotencyKey(idempotencyKey);
-        if (existing) return replayExisting(idempotencyKey, input, reply);
+        if (existing) {
+          return replayExisting(idempotencyKey, input, reply, userId);
+        }
       } else {
         idempotencyKey = `auto:${randomUUID()}`;
       }
-
-      // Optional account linking (Phase 4): a valid role "user"
-      // token links the contribution to that account. No token, an
-      // invalid/expired token, an admin token, or a disabled user all
-      // mean guest. This never blocks payment.
-      const userId = await resolveOptionalUserId(app, request);
 
       const chargedPesewas = grossUpPesewas(input.amountPesewas);
       const reference = `sl_${randomBytes(16).toString('hex')}`;
@@ -354,7 +416,7 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
 
       if (!created) {
         // Lost the concurrent-insert race on the idempotency key.
-        return replayExisting(idempotencyKey, input, reply);
+        return replayExisting(idempotencyKey, input, reply, userId);
       }
 
       let authorizationUrl: string;
@@ -426,7 +488,7 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
   // email, or message.
   app.get(
     '/contributions/:reference/status',
-    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    { config: { rateLimit: { max: 60, timeWindow: '1 minute', keyGenerator: rateLimitKey } } },
     async (request) => {
       const { reference } = referenceParams.parse(request.params);
       const [row] = await getDb()

@@ -5,7 +5,13 @@ import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { admins } from '../db/schema.js';
 import { writeAudit } from '../lib/audit.js';
-import { unauthorized } from '../lib/errors.js';
+import { rateLimitKey } from '../lib/client-ip.js';
+import {
+  clearFailures,
+  isFailureThrottled,
+  recordFailure,
+} from '../lib/rate-limit.js';
+import { ApiError, unauthorized } from '../lib/errors.js';
 
 const loginBody = z.object({
   email: z.email(),
@@ -22,12 +28,22 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     '/auth/login',
     {
       config: {
-        rateLimit: { max: 10, timeWindow: '15 minutes' },
+        rateLimit: { max: 10, timeWindow: '15 minutes', keyGenerator: rateLimitKey },
       },
     },
     async (request) => {
       const { email, password } = loginBody.parse(request.body);
       const normalizedEmail = email.trim().toLowerCase();
+      // Per-account failure throttle, same as user login: IP limits
+      // alone do not stop stuffing one admin account from many IPs.
+      const throttleKey = `admin-login:${normalizedEmail}`;
+      if (isFailureThrottled(throttleKey, 10, 15 * 60 * 1000)) {
+        throw new ApiError(
+          429,
+          'RATE_LIMITED',
+          'Too many requests, please try again later',
+        );
+      }
 
       const [admin] = await getDb()
         .select()
@@ -42,8 +58,10 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       // One generic message for unknown email, wrong password, and
       // deactivated accounts: no user enumeration.
       if (!admin || !admin.isActive || !passwordOk) {
+        recordFailure(throttleKey, 15 * 60 * 1000);
         throw unauthorized('Invalid email or password');
       }
+      clearFailures(throttleKey);
 
       const token = app.jwt.sign(
         { sub: admin.id, email: admin.email, role: 'admin' },

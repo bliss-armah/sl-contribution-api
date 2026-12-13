@@ -7,7 +7,11 @@ import { env, jwtSecret, usingDevJwtSecret } from './config/env.js';
 import { closeDb } from './db/index.js';
 import { authenticate, authenticateUser } from './lib/auth.js';
 import { AVATAR_MAX_BYTES } from './lib/avatars.js';
-import { errorHandler, notFoundHandler } from './lib/errors.js';
+import {
+  errLogSerializer,
+  errorHandler,
+  notFoundHandler,
+} from './lib/errors.js';
 import { adminRoutes } from './routes/admin.js';
 import { authRoutes } from './routes/auth.js';
 import { campaignRoutes } from './routes/campaigns.js';
@@ -23,10 +27,20 @@ async function main(): Promise<void> {
   const app = Fastify({
     logger: {
       level: env.NODE_ENV === 'production' ? 'info' : 'debug',
-      redact: ['req.headers.authorization', 'req.headers.cookie'],
+      redact: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        // Trusted-UI shared secret (lib/client-ip.ts): never logged.
+        'req.headers["x-sl-ui-secret"]',
+      ],
+      // Drizzle/pg errors embed query params (password hashes,
+      // emails, phones); the serializer withholds them from logs.
+      serializers: { err: errLogSerializer },
     },
     // Only behind a real proxy (TRUST_PROXY=true) may X-Forwarded-For
-    // decide request.ip; otherwise clients could spoof it.
+    // decide request.ip; otherwise clients could spoof it. The
+    // trusted-UI headers (x-sl-ui-secret + x-sl-client-ip) take
+    // precedence over this for rate limits/audit: lib/client-ip.ts.
     trustProxy: env.TRUST_PROXY,
   });
 
@@ -68,6 +82,13 @@ async function main(): Promise<void> {
     app.log.warn(
       'JWT_SECRET is not set: using the public development fallback secret. ' +
         'Set JWT_SECRET in .env before deploying anywhere.',
+    );
+  }
+  if (!env.UI_PROXY_SECRET) {
+    app.log.warn(
+      'UI_PROXY_SECRET is not set: x-sl-client-ip is ignored and every ' +
+        'UI-proxied visitor shares one rate-limit bucket. Required in ' +
+        'production; set it (same value) on the API and UI server.',
     );
   }
   await app.register(jwt, { secret: jwtSecret });

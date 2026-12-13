@@ -89,6 +89,16 @@ const envSchema = z.object({
   // storage (Supabase Storage / S3) and keep only the URL in the DB,
   // otherwise a redeploy or a second instance loses/strands files.
   UPLOADS_DIR: z.string().min(1).default('uploads'),
+  // Shared secret identifying the trusted UI server (Phase 4 review).
+  // The UI calls this API server-side, so without this every visitor
+  // collapses into the UI server's single IP for rate limiting. When
+  // set, a request carrying x-sl-ui-secret matching this value
+  // (timing-safe) plus a valid x-sl-client-ip is rate-limited (and
+  // audit-logged) as that client IP; see lib/client-ip.ts. Optional
+  // in development, REQUIRED in production (config guard below),
+  // minimum 32 characters when set. Never expose it to browsers:
+  // it lives only in the UI server's environment.
+  UI_PROXY_SECRET: optionalNonEmpty,
   TRUST_PROXY: z
     .enum(['true', 'false'])
     .default('false')
@@ -175,6 +185,16 @@ export function validateEnvConfig(config: Env): void {
         (isProduction
           ? ' in production'
           : ' (or http://localhost / http://127.0.0.1 for a mock outside production)'),
+    );
+  }
+
+  if (config.UI_PROXY_SECRET && config.UI_PROXY_SECRET.length < 32) {
+    problems.push('UI_PROXY_SECRET: must be at least 32 characters when set');
+  }
+  if (isProduction && !config.UI_PROXY_SECRET) {
+    problems.push(
+      'UI_PROXY_SECRET: required in production so per-client rate limits ' +
+        'survive the UI server proxy (see lib/client-ip.ts)',
     );
   }
 
