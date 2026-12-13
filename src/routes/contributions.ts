@@ -11,6 +11,7 @@ import {
   type Contribution,
 } from '../db/schema.js';
 import { writeAudit } from '../lib/audit.js';
+import { resolveOptionalUserId } from '../lib/auth.js';
 import { adminContributions } from '../lib/contributions.js';
 import {
   ApiError,
@@ -306,6 +307,12 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
         idempotencyKey = `auto:${randomUUID()}`;
       }
 
+      // Optional account linking (Phase 4): a valid role "user"
+      // token links the contribution to that account. No token, an
+      // invalid/expired token, an admin token, or a disabled user all
+      // mean guest. This never blocks payment.
+      const userId = await resolveOptionalUserId(app, request);
+
       const chargedPesewas = grossUpPesewas(input.amountPesewas);
       const reference = `sl_${randomBytes(16).toString('hex')}`;
 
@@ -318,6 +325,7 @@ export async function contributionRoutes(app: FastifyInstance): Promise<void> {
           .insert(contributions)
           .values({
             campaignId: campaign.id,
+            userId,
             reference,
             idempotencyKey,
             contributorName: input.name,

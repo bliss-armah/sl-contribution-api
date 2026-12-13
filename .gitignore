@@ -5,3 +5,6 @@ dist/
 !.env.example
 *.log
 .DS_Store
+
+# Avatar uploads (Phase 4): runtime files, never committed.
+uploads/

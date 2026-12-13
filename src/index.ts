@@ -1,16 +1,19 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import jwt from '@fastify/jwt';
+import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import { env, jwtSecret, usingDevJwtSecret } from './config/env.js';
 import { closeDb } from './db/index.js';
-import { authenticate } from './lib/auth.js';
+import { authenticate, authenticateUser } from './lib/auth.js';
+import { AVATAR_MAX_BYTES } from './lib/avatars.js';
 import { errorHandler, notFoundHandler } from './lib/errors.js';
 import { adminRoutes } from './routes/admin.js';
 import { authRoutes } from './routes/auth.js';
 import { campaignRoutes } from './routes/campaigns.js';
 import { contributionRoutes } from './routes/contributions.js';
 import { refundRoutes } from './routes/refunds.js';
+import { userRoutes } from './routes/users.js';
 import { webhookRoutes } from './routes/webhooks.js';
 
 const SERVICE_NAME = 'sl-contribution-api';
@@ -69,6 +72,15 @@ async function main(): Promise<void> {
   }
   await app.register(jwt, { secret: jwtSecret });
   app.decorate('authenticate', authenticate);
+  app.decorate('authenticateUser', authenticateUser);
+
+  // Avatar uploads only (Phase 4): one file, hard 2 MB cap enforced
+  // while streaming, so an oversize upload is rejected (413) without
+  // buffering unbounded data. Type is sniffed from magic bytes in
+  // the route, never trusted from the client.
+  await app.register(multipart, {
+    limits: { fileSize: AVATAR_MAX_BYTES, files: 1, fields: 5 },
+  });
 
   // Per-route limits only (login); no global limit yet.
   await app.register(rateLimit, { global: false });
@@ -87,6 +99,7 @@ async function main(): Promise<void> {
   await app.register(adminRoutes);
   await app.register(refundRoutes);
   await app.register(webhookRoutes);
+  await app.register(userRoutes);
 
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'shutting down');

@@ -111,6 +111,40 @@ export const admins = pgTable('admins', {
   ...timestamps,
 });
 
+/**
+ * Contributor accounts (Phase 4). Separate from admins: a user token
+ * (role "user") can never act as an admin and vice versa. Email is
+ * stored lowercased by the API and unique case-insensitively via the
+ * lower(email) index below; username is a lowercase slug
+ * (^[a-z0-9_]{3,30}$), unique, shown on leaderboards/public profile.
+ * leaderboard_opt_out defaults false: presence is visible by default,
+ * opting out hides the user from boards and nulls their public total.
+ * Anonymous contributions never appear on boards regardless.
+ */
+export const users = pgTable(
+  'users',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    email: text('email').notNull(),
+    passwordHash: text('password_hash').notNull(),
+    displayName: text('display_name').notNull(),
+    username: text('username').notNull(),
+    avatarUrl: text('avatar_url'),
+    leaderboardOptOut: boolean('leaderboard_opt_out').notNull().default(false),
+    isActive: boolean('is_active').notNull().default(true),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('users_email_lower_uidx').on(sql`lower(${table.email})`),
+    uniqueIndex('users_username_uidx').on(table.username),
+    check(
+      'users_username_format',
+      sql`${table.username} ~ '^[a-z0-9_]{3,30}$'`,
+    ),
+    check('users_email_lowercase', sql`${table.email} = lower(${table.email})`),
+  ],
+);
+
 export const campaigns = pgTable(
   'campaigns',
   {
@@ -164,6 +198,10 @@ export const contributions = pgTable(
     campaignId: uuid('campaign_id')
       .notNull()
       .references(() => campaigns.id),
+    // Phase 4: set when the contributor was logged in (or later claimed
+    // the guest contribution). Null = guest; guest contribution stays
+    // a first-class path, an account is an upgrade, never a wall.
+    userId: uuid('user_id').references(() => users.id),
     // Our reference, sent to Paystack. Unique so a retry or duplicate
     // webhook can never double-count toward the target.
     reference: text('reference').notNull().unique(),
@@ -186,6 +224,7 @@ export const contributions = pgTable(
       table.campaignId,
       table.status,
     ),
+    index('contributions_user_status_idx').on(table.userId, table.status),
     check('contributions_amount_positive', sql`${table.amountPesewas} > 0`),
     check(
       'contributions_charged_covers_amount',
@@ -431,6 +470,7 @@ export const auditLog = pgTable(
 );
 
 export type Admin = typeof admins.$inferSelect;
+export type User = typeof users.$inferSelect;
 export type Campaign = typeof campaigns.$inferSelect;
 export type CampaignUpdate = typeof campaignUpdates.$inferSelect;
 export type Contribution = typeof contributions.$inferSelect;

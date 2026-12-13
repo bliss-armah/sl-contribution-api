@@ -89,6 +89,19 @@ export function errorHandler(
     void reply.status(404).send(body('NOT_FOUND', 'Not found'));
     return;
   }
+  if (statusCode === 413) {
+    // e.g. avatar upload over the multipart file-size limit.
+    void reply
+      .status(413)
+      .send(body('FILE_TOO_LARGE', 'Uploaded file is too large'));
+    return;
+  }
+  if (statusCode === 415) {
+    void reply
+      .status(415)
+      .send(body('UNSUPPORTED_MEDIA_TYPE', 'Unsupported media type'));
+    return;
+  }
 
   request.log.error({ err: error }, 'unhandled error');
   void reply

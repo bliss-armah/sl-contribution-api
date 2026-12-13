@@ -81,6 +81,18 @@ successful contributions, never stored counters.
 | GET | `/health` | - | `{ "status": "ok" }` |
 | POST | `/auth/login` | - | `{ email, password }` -> `{ token, admin }`; rate-limited |
 | GET | `/auth/me` | Bearer | `{ admin }` |
+| POST | `/users/register` | - | `{ email, password (>=8), displayName }` -> 201 `{ token, user }`; username auto-generated; duplicate email 409 `EMAIL_TAKEN`; rate-limited |
+| POST | `/users/login` | - | `{ email, password }` -> `{ token, user }`; generic 401, no enumeration; rate-limited |
+| GET/PATCH | `/users/me` | User Bearer | `{ user }`; PATCH `{ displayName?, username?, leaderboardOptOut? }`, username `^[a-z0-9_]{3,30}$`, collision 409 `USERNAME_TAKEN` |
+| POST | `/users/me/password` | User Bearer | `{ currentPassword, newPassword }` -> `{ success: true }` |
+| POST/DELETE | `/users/me/avatar` | User Bearer | multipart single file (JPEG/PNG/WebP by magic bytes, max 2 MB, metadata stripped) -> `{ user }`; DELETE clears it |
+| GET | `/uploads/avatars/:file` | - | Avatar bytes, `nosniff`, immutable cache |
+| POST | `/users/me/claim` | User Bearer | `{ reference, phone }` claims a successful unclaimed guest contribution; one generic error for every mismatch; rate-limited, audit-logged |
+| GET | `/users/me/contributions` | User Bearer | Own contributions, paginated (`limit`/`offset`, `total`) |
+| GET | `/users/me/stats` | User Bearer | `{ totalGivenPesewas, contributionCount, campaignsSupported, memberSince, badges }` (successful, anonymous included) |
+| GET | `/leaderboards/global?period=all\|month` | - | Top 50 `{ period, leaderboard: [{ rank, user: { displayName, username, avatarUrl }, totalGivenPesewas, contributionCount }] }` |
+| GET | `/campaigns/:slug/leaderboard?period=all\|month` | - | Same per campaign; 404 unless campaign is active |
+| GET | `/users/:username` | - | Public profile `{ user: { displayName, username, avatarUrl, memberSince, totalGivenPesewas, badges } }`; opt-out -> total `null`, badges `[]`; 404 unknown/inactive |
 | GET | `/campaigns` | - | `{ campaigns: [...] }`, active only, newest first |
 | GET | `/campaigns/:slug` | - | `{ campaign }` incl. `recentContributors` (latest 20 successful, anonymous masked, no phone/email); 404 unless active |
 | POST | `/campaigns/:slug/contributions` | - | Start a contribution; see below. Rate-limited |
@@ -250,6 +262,72 @@ needs `RESEND_API_KEY` + `RECEIPT_FROM_EMAIL` (`RESEND_FROM_EMAIL` still
 accepted). Unconfigured channels log skipped with the reference only and
 send nothing. Receipt failures never roll back a payment.
 
+## Phase 4: user accounts, personal space, leaderboards
+
+**Accounts.** Contributors can register (`POST /users/register`) and log
+in with email + password. Registration returns `201 { token, user }`
+(they are signed in immediately); `user` is
+`{ id, email, displayName, username, avatarUrl, leaderboardOptOut, createdAt }`.
+The username is auto-generated from the display name (slug, numeric
+suffix on collision: `ama_serwaa`, `ama_serwaa2`) and can be changed via
+`PATCH /users/me`. User tokens carry `role: "user"` and live 7 days;
+admin tokens now carry `role: "admin"`. The two roles are never
+interchangeable, and a role-less token (minted before Phase 4) is
+rejected by both guards, so deploying Phase 4 logs existing admins out
+once. Disabling a user (`users.is_active = false`) cuts their token on
+the next request. Password change does not revoke already-issued
+tokens (no revocation list in v1); disabling the account does.
+Campaign creation stays admin-only: an account is a personal space,
+not an organizer account.
+
+**Guest contribution stays.** `POST /campaigns/:slug/contributions`
+accepts an optional user Bearer token: a valid one links the
+contribution (`contributions.user_id`); no token, an invalid/expired
+token, an admin token or a disabled user all contribute as guest. It
+never blocks payment. (An idempotency-key replay returns the original
+contribution as first created; claim it afterwards if it was guest.)
+Past guest gifts are claimed with `POST /users/me/claim`
+`{ reference, phone }`: the contribution must be successful, unclaimed,
+and the phone must match the stored (normalized) number. Every failure
+returns the identical generic error so the endpoint is not an oracle
+for which references exist or which phone paid. Claims are
+rate-limited and audit-logged (no phone/email in the audit metadata).
+
+**Personal space.** `GET /users/me/contributions` (paginated, own
+rows only, intended + charged pesewas, status, reference, anonymous
+flag) and `GET /users/me/stats` (successful intended total including
+anonymous gifts, count, distinct campaigns, member since, badges:
+`first_contribution`, `total_100`/`total_500`/`total_1000` at
+GHc100/500/1000 given, `count_5`/`count_10`, each `{ id, label, earned }`).
+
+**Leaderboards.** `GET /leaderboards/global` and
+`GET /campaigns/:slug/leaderboard`, `?period=all|month` (default
+`all`), top 50. Only successful, non-anonymous, account-linked
+contributions count, and only for users who have not opted out
+(`leaderboardOptOut`, default visible) and are active. Amounts are
+intended pesewas. `month` is the current calendar month in
+Africa/Accra, bounded in SQL on `coalesce(paid_at, created_at)`.
+Order is deterministic: total desc, count desc, earliest first
+contribution asc, username asc; `rank` is the position in that order.
+The public profile (`GET /users/:username`) shows display name,
+username, avatar, member since, and a total/badges computed on
+non-anonymous giving only, so an anonymous gift never moves a public
+number; opted-out users show `totalGivenPesewas: null` and no badges.
+No public response contains an email or phone number.
+
+**Avatars.** `POST /users/me/avatar` takes one multipart file field
+(named `file`): JPEG, PNG or WebP decided by magic bytes (never the
+declared type), max 2 MB (413 over, 415 wrong type). EXIF/GPS/XMP/text
+metadata is stripped before storage. Files live under
+`<UPLOADS_DIR>/avatars/` (default `uploads/avatars/`, gitignored) with
+random names and are served by `GET /uploads/avatars/:file` with the
+correct content type, `nosniff` and immutable caching; replacing or
+deleting an avatar deletes the old file. `avatarUrl` values are API
+paths (`/uploads/avatars/<file>`); the UI prefixes the API origin.
+**Production note:** local disk is a single-instance store. Before
+scaling out or deploying on an ephemeral filesystem, move avatars to
+object storage (Supabase Storage / S3) and keep only the URL in the DB.
+
 ## Money rules
 
 - All amounts are **integer pesewas**. Never floats, never cedis.
@@ -294,7 +372,9 @@ src/
   lib/pagination.ts  Bounded limit/offset parsing
   lib/pii.ts         Phone/email masking for admin lists
   lib/rate-limit.ts  In-memory per-phone contribute limiter
-  lib/auth.ts       JWT payload types + authenticate preHandler
+  lib/auth.ts       Role-separated JWT guards (admin/user) + optional-user resolve
+  lib/users.ts      User shapes, username slugs, badges, stats, leaderboards
+  lib/avatars.ts    Avatar magic-byte sniff, metadata strip, disk storage
   lib/campaigns.ts  Slug generation, campaign queries + response shape
   lib/errors.ts     Consistent error shape + handler
   lib/audit.ts      Best-effort audit_log writes
@@ -304,6 +384,7 @@ src/
   routes/webhooks.ts Paystack webhook (raw-body signature, verify, ledger, disputes/refunds)
   routes/admin.ts    Settings, dashboard, audit, reconciliation endpoints
   routes/refunds.ts  Maker-checker refund endpoints
+  routes/users.ts    Register/login, profile, avatar, claim, stats, leaderboards
   scripts/seed-admin.ts  npm run seed:admin
   scripts/reconcile.ts   npm run reconcile
   scripts/sweep-pending.ts npm run sweep:pending (contributions + refunds)

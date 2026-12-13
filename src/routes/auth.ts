@@ -46,7 +46,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const token = app.jwt.sign(
-        { sub: admin.id, email: admin.email },
+        { sub: admin.id, email: admin.email, role: 'admin' },
         { expiresIn: '24h' },
       );
 

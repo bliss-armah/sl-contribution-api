@@ -83,6 +83,12 @@ const envSchema = z.object({
   // really sits behind a proxy that sets it. Default false: trusting
   // it unconditionally lets any client spoof its IP past rate limits
   // and into audit logs. Set TRUST_PROXY=true behind a real proxy.
+  // Avatar uploads (Phase 4) are stored under <UPLOADS_DIR>/avatars/
+  // on local disk and served by GET /uploads/avatars/:file. This is a
+  // single-instance v1 store: in production move avatars to object
+  // storage (Supabase Storage / S3) and keep only the URL in the DB,
+  // otherwise a redeploy or a second instance loses/strands files.
+  UPLOADS_DIR: z.string().min(1).default('uploads'),
   TRUST_PROXY: z
     .enum(['true', 'false'])
     .default('false')
