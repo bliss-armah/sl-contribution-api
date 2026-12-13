@@ -10,6 +10,7 @@ import {
   listCampaigns,
   uniqueSlug,
 } from '../lib/campaigns.js';
+import { recentContributors } from '../lib/contributions.js';
 import { notFound } from '../lib/errors.js';
 
 const campaignStatusInput = z.enum(['draft', 'active', 'paused', 'closed']);
@@ -61,7 +62,14 @@ export async function campaignRoutes(app: FastifyInstance): Promise<void> {
     // ones publicly: 404 either way.
     const campaign = await getCampaignBySlug(slug);
     if (!campaign) throw notFound('Campaign not found');
-    return { campaign };
+    // Latest successful contributors, privacy-masked (see
+    // lib/contributions.ts): no phone/email, anonymous fully hidden.
+    return {
+      campaign: {
+        ...campaign,
+        recentContributors: await recentContributors(campaign.id),
+      },
+    };
   });
 
   // ---- Admin --------------------------------------------------------

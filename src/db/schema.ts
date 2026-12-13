@@ -8,6 +8,7 @@ import {
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -179,6 +180,10 @@ export const paymentTransactions = pgTable(
     provider: text('provider').notNull().default('paystack'),
     providerReference: text('provider_reference').notNull().unique(),
     channel: text('channel'), // mobile_money, card, bank, ...
+    // Paystack hosted-checkout URL from transaction/initialize. Stored
+    // so an Idempotency-Key replay returns the same checkout instead
+    // of initializing (and charging) a second transaction.
+    authorizationUrl: text('authorization_url'),
     status: paymentTransactionStatus('status').notNull().default('initiated'),
     chargedPesewas: bigint('charged_pesewas', { mode: 'number' }).notNull(),
     // Actuals from Paystack's transaction record, never our estimate.
@@ -219,6 +224,14 @@ export const ledgerEntries = pgTable(
   (table) => [
     index('ledger_entries_campaign_idx').on(table.campaignId, table.entryType),
     index('ledger_entries_contribution_idx').on(table.contributionId),
+    // One entry of each type per contribution: a duplicate webhook can
+    // never double-write gross/fee/net. (contribution_id is nullable
+    // for future campaign-level entries; Postgres treats NULLs as
+    // distinct, so those are not constrained by this index.)
+    uniqueIndex('ledger_entries_contribution_type_uidx').on(
+      table.contributionId,
+      table.entryType,
+    ),
     check('ledger_entries_amount_nonzero', sql`${table.amountPesewas} <> 0`),
   ],
 );
@@ -261,6 +274,10 @@ export const webhookEvents = pgTable(
     eventId: text('event_id').unique(),
     eventType: text('event_type').notNull(),
     providerReference: text('provider_reference'),
+    // SHA-256 of the raw request body. With provider + event_type this
+    // is the dedupe key: Paystack retries deliver byte-identical
+    // payloads, so a retry collides here instead of reprocessing.
+    payloadHash: text('payload_hash'),
     payload: jsonb('payload').notNull(),
     signatureValid: boolean('signature_valid'),
     processedAt: timestamp('processed_at', { withTimezone: true }),
@@ -272,6 +289,11 @@ export const webhookEvents = pgTable(
   (table) => [
     index('webhook_events_reference_idx').on(table.providerReference),
     index('webhook_events_unprocessed_idx').on(table.processedAt),
+    uniqueIndex('webhook_events_dedupe_uidx').on(
+      table.provider,
+      table.eventType,
+      table.payloadHash,
+    ),
   ],
 );
 

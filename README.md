@@ -79,10 +79,31 @@ successful contributions, never stored counters.
 | POST | `/auth/login` | - | `{ email, password }` -> `{ token, admin }`; rate-limited |
 | GET | `/auth/me` | Bearer | `{ admin }` |
 | GET | `/campaigns` | - | `{ campaigns: [...] }`, active only, newest first |
-| GET | `/campaigns/:slug` | - | `{ campaign }`; 404 unless active |
+| GET | `/campaigns/:slug` | - | `{ campaign }` incl. `recentContributors` (latest 20 successful, anonymous masked, no phone/email); 404 unless active |
+| POST | `/campaigns/:slug/contributions` | - | Start a contribution; see below. Rate-limited |
+| GET | `/contributions/:reference/status` | - | `{ status, amountPesewas, campaign: { title, slug }, createdAt }`; no personal data |
+| POST | `/webhooks/paystack` | Paystack signature | `charge.success` / `charge.failed`; verified server-to-server before anything counts as paid |
+| GET | `/admin/campaigns/:id/contributions` | Bearer | Full list incl. name/phone/email/fee, newest first |
 | GET | `/admin/campaigns` | Bearer | all statuses, newest first |
 | POST | `/admin/campaigns` | Bearer | 201 `{ campaign }`; slug auto-generated from title |
 | PATCH | `/admin/campaigns/:id` | Bearer | partial update; slug never changes |
+
+Contribute body: `amountPesewas` (intended amount, integer, 100 to
+10,000,000), `name`, `phone` (Ghana number), `email`, optional
+`anonymous` (default false), optional `message` (max 500). Send an
+`Idempotency-Key` header (8-200 chars) per attempt: replaying it returns
+the same contribution and checkout URL without a second charge. Response
+201: `{ reference, authorizationUrl, amountPesewas, chargedPesewas,
+processingPesewas }` where charged is the grossed-up amount. Redirect the
+contributor to `authorizationUrl`; Paystack returns them to
+`PUBLIC_UI_URL/contribute/callback`, where the UI polls the status
+endpoint. Non-active campaigns 404; an active campaign past its deadline
+returns 409 `CAMPAIGN_DEADLINE_PASSED`. With no `PAYSTACK_SECRET_KEY`
+configured, contribution creation and the webhook return 503
+`payments_not_configured` and create no rows. A payment initiated before
+the deadline but confirmed by Paystack after it is still credited (the
+money was taken). Receipts go by Arkesel SMS / Resend email only when
+their keys are configured; otherwise they are logged as skipped.
 
 Create campaign body: `title` (3-120), `story` (min 20),
 `targetAmountPesewas` (positive integer), `deadline` (ISO datetime, must
@@ -120,13 +141,18 @@ src/
   config/env.ts     Zod-validated environment (fails loud, never logs values)
   db/schema.ts      Drizzle Postgres schema (core tables)
   db/index.ts       Lazy database client
-  lib/money.ts      Gross-up formula and fee constants
+  lib/money.ts      Gross-up formula, fee constants, GHS formatting
+  lib/paystack.ts   Paystack initialize/verify + webhook signature check
+  lib/receipts.ts   Arkesel SMS / Resend email receipts (config-gated)
+  lib/contributions.ts Recent-contributor + admin contribution queries
   lib/auth.ts       JWT payload types + authenticate preHandler
   lib/campaigns.ts  Slug generation, campaign queries + response shape
   lib/errors.ts     Consistent error shape + handler
   lib/audit.ts      Best-effort audit_log writes
   routes/auth.ts    Admin login / me
   routes/campaigns.ts Public + admin campaign endpoints
+  routes/contributions.ts Contribute, status, admin contribution list
+  routes/webhooks.ts Paystack webhook (raw-body signature, verify, ledger)
   scripts/seed-admin.ts  npm run seed:admin
 docker-compose.yml  Local Postgres 16 for development
 drizzle.config.ts   Migration config

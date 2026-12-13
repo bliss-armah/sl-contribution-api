@@ -25,6 +25,12 @@ export const unauthorized = (message = 'Authentication required'): ApiError =>
   new ApiError(401, 'UNAUTHORIZED', message);
 export const notFound = (message = 'Not found'): ApiError =>
   new ApiError(404, 'NOT_FOUND', message);
+export const conflict = (code: string, message: string): ApiError =>
+  new ApiError(409, code, message);
+export const badGateway = (code: string, message: string): ApiError =>
+  new ApiError(502, code, message);
+export const serviceUnavailable = (code: string, message: string): ApiError =>
+  new ApiError(503, code, message);
 
 interface ErrorBody {
   error: { code: string; message: string; details?: unknown };

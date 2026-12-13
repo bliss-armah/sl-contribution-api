@@ -20,3 +20,18 @@ export function grossUpPesewas(amountPesewas: number): number {
   const charged = (numerator + denominator - 1n) / denominator; // ceil
   return Number(charged);
 }
+
+/**
+ * Integer pesewas -> "GHS 100.00" for receipts. Integer arithmetic
+ * only; the cedi sign is avoided so SMS stays in the GSM charset.
+ */
+export function formatGhs(amountPesewas: number): string {
+  if (!Number.isSafeInteger(amountPesewas)) {
+    throw new Error('amountPesewas must be an integer');
+  }
+  const sign = amountPesewas < 0 ? '-' : '';
+  const abs = Math.abs(amountPesewas);
+  const cedis = Math.floor(abs / 100);
+  const pesewas = abs % 100;
+  return `${sign}GHS ${cedis}.${String(pesewas).padStart(2, '0')}`;
+}

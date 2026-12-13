@@ -1,6 +1,20 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
+/**
+ * Optional secret/config value where an empty or whitespace-only value
+ * counts as "not configured" (e.g. PAYSTACK_SECRET_KEY= in .env), so
+ * routes can fail with a clean 503 instead of the process failing to
+ * boot on a min(1) check.
+ */
+const optionalNonEmpty = z
+  .string()
+  .optional()
+  .transform((value) => {
+    const trimmed = value?.trim();
+    return trimmed ? trimmed : undefined;
+  });
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -17,10 +31,26 @@ const envSchema = z.object({
   ADMIN_EMAIL: z.email().optional(),
   ADMIN_PASSWORD: z.string().min(1).optional(),
   ADMIN_NAME: z.string().min(1).optional(),
-  PAYSTACK_SECRET_KEY: z.string().min(1).optional(),
-  PAYSTACK_PUBLIC_KEY: z.string().min(1).optional(),
-  ARKESEL_API_KEY: z.string().min(1).optional(),
-  RESEND_API_KEY: z.string().min(1).optional(),
+  // Paystack. Unset/empty secret = payments disabled: contribution
+  // creation and the webhook return 503 payments_not_configured and
+  // create no rows. Test keys first, never live keys in development.
+  PAYSTACK_SECRET_KEY: optionalNonEmpty,
+  PAYSTACK_PUBLIC_KEY: optionalNonEmpty,
+  // Overridable so tests can point at a mock Paystack; production
+  // leaves this unset and gets the real API.
+  PAYSTACK_API_BASE_URL: z.url().default('https://api.paystack.co'),
+  // Where Paystack sends the contributor back to after checkout:
+  // callback_url = PUBLIC_UI_URL + /contribute/callback.
+  PUBLIC_UI_URL: z.url().default('http://localhost:3000'),
+  // Receipts. Each channel sends only when its key is configured;
+  // otherwise the receipt is logged as skipped, never fake-sent.
+  ARKESEL_API_KEY: optionalNonEmpty,
+  // Registered Arkesel sender ID (max 11 chars).
+  ARKESEL_SENDER_ID: optionalNonEmpty,
+  RESEND_API_KEY: optionalNonEmpty,
+  // Verified Resend sender, e.g. "Star Legends <receipts@example.com>".
+  // Email receipts need both this and RESEND_API_KEY.
+  RESEND_FROM_EMAIL: optionalNonEmpty,
 });
 
 const parsed = envSchema.safeParse(process.env);

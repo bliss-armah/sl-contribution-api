@@ -8,6 +8,8 @@ import { authenticate } from './lib/auth.js';
 import { errorHandler, notFoundHandler } from './lib/errors.js';
 import { authRoutes } from './routes/auth.js';
 import { campaignRoutes } from './routes/campaigns.js';
+import { contributionRoutes } from './routes/contributions.js';
+import { webhookRoutes } from './routes/webhooks.js';
 
 const SERVICE_NAME = 'sl-contribution-api';
 const SERVICE_VERSION = '0.1.0';
@@ -51,6 +53,8 @@ async function main(): Promise<void> {
 
   await app.register(authRoutes);
   await app.register(campaignRoutes);
+  await app.register(contributionRoutes);
+  await app.register(webhookRoutes);
 
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'shutting down');

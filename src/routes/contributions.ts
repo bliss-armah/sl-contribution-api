@@ -1,0 +1,425 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { and, desc, eq } from 'drizzle-orm';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { env } from '../config/env.js';
+import { getDb } from '../db/index.js';
+import {
+  campaigns,
+  contributions,
+  paymentTransactions,
+  type Contribution,
+} from '../db/schema.js';
+import { adminContributions } from '../lib/contributions.js';
+import {
+  ApiError,
+  badGateway,
+  conflict,
+  notFound,
+  serviceUnavailable,
+} from '../lib/errors.js';
+import { grossUpPesewas } from '../lib/money.js';
+import { initializeTransaction, PaystackError } from '../lib/paystack.js';
+
+/**
+ * Public contribution creation (no account), public status lookup,
+ * and the admin contribution list.
+ *
+ * Error-code choices:
+ * - Campaign missing or not active (draft/paused/closed/cancelled):
+ *   404 NOT_FOUND, matching the public GET /campaigns/:slug, so
+ *   non-public campaigns stay indistinguishable from missing ones.
+ * - Campaign active but deadline passed: 409 CAMPAIGN_DEADLINE_PASSED.
+ *   The campaign page is public, so there is nothing to hide and the
+ *   contributor gets a clear reason.
+ * - Paystack not configured: 503 payments_not_configured, checked
+ *   before any row is created.
+ */
+
+const MIN_AMOUNT_PESEWAS = 100; // GHS 1.00
+const MAX_AMOUNT_PESEWAS = 10_000_000; // GHS 100,000.00
+// An initiated contribution with no checkout URL after this long is
+// stale: its initialize request is gone and replay must not 409 forever.
+const STALE_INIT_MS = 15 * 60 * 1000;
+
+const slugParams = z.object({ slug: z.string().min(1).max(200) });
+const idParams = z.object({ id: z.uuid() });
+const referenceParams = z.object({ reference: z.string().min(1).max(100) });
+
+// Loose Ghana phone: 0XXXXXXXXX, 233XXXXXXXXX, or +233XXXXXXXXX,
+// ignoring spaces and dashes. Deliberately not a strict network-prefix
+// check; Paystack/MoMo is the real validator at payment time. Stored
+// normalized to 233XXXXXXXXX so one number has one representation
+// (receipts, admin list, dedupe) however it was typed.
+const ghanaPhone = z
+  .string()
+  .trim()
+  .transform((value) => value.replace(/[\s-]/g, ''))
+  .refine((value) => /^(\+233|233|0)\d{9}$/.test(value), {
+    message: 'phone must be a valid Ghana phone number',
+  })
+  .transform((value) => `233${value.slice(-9)}`);
+
+const createContributionBody = z.object({
+  // Intended amount. Integer pesewas only; floats rejected.
+  amountPesewas: z
+    .number()
+    .int('amountPesewas must be an integer number of pesewas')
+    .min(MIN_AMOUNT_PESEWAS, `amountPesewas must be at least ${MIN_AMOUNT_PESEWAS}`)
+    .max(MAX_AMOUNT_PESEWAS, `amountPesewas must be at most ${MAX_AMOUNT_PESEWAS}`),
+  name: z.string().trim().min(1).max(100),
+  phone: ghanaPhone,
+  // Paystack requires an email per transaction.
+  email: z.email().max(254).transform((value) => value.trim().toLowerCase()),
+  anonymous: z.boolean().default(false),
+  message: z.string().trim().max(500).optional(),
+});
+
+type CreateContributionInput = z.infer<typeof createContributionBody>;
+
+interface ContributionWithCheckout {
+  contribution: Contribution;
+  authorizationUrl: string | null;
+}
+
+async function findByIdempotencyKey(
+  idempotencyKey: string,
+): Promise<ContributionWithCheckout | undefined> {
+  const rows = await getDb()
+    .select({
+      contribution: contributions,
+      authorizationUrl: paymentTransactions.authorizationUrl,
+    })
+    .from(contributions)
+    .leftJoin(
+      paymentTransactions,
+      eq(paymentTransactions.contributionId, contributions.id),
+    )
+    .where(eq(contributions.idempotencyKey, idempotencyKey))
+    .orderBy(desc(paymentTransactions.createdAt))
+    .limit(1);
+  return rows[0];
+}
+
+function creationResponse(row: ContributionWithCheckout) {
+  const amountPesewas = Number(row.contribution.amountPesewas);
+  const chargedPesewas = Number(row.contribution.chargedPesewas);
+  return {
+    reference: row.contribution.reference,
+    authorizationUrl: row.authorizationUrl,
+    amountPesewas,
+    chargedPesewas,
+    processingPesewas: chargedPesewas - amountPesewas,
+  };
+}
+
+/**
+ * Idempotency-Key replay: the same key (scoped to the campaign)
+ * returns the original contribution and checkout URL without a second
+ * Paystack initialize and without new rows. A concurrent duplicate
+ * that arrives while the first request is still initializing waits
+ * briefly for its outcome instead of double-initializing.
+ */
+async function replayExisting(
+  idempotencyKey: string,
+  input: CreateContributionInput,
+  reply: FastifyReply,
+): Promise<FastifyReply> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const existing = await findByIdempotencyKey(idempotencyKey);
+    if (!existing) {
+      // The conflicting insert rolled back; ask the client to retry.
+      throw conflict(
+        'IDEMPOTENCY_IN_PROGRESS',
+        'A request with this Idempotency-Key is in progress, please retry',
+      );
+    }
+    const { contribution } = existing;
+    if (
+      Number(contribution.amountPesewas) !== input.amountPesewas ||
+      contribution.contributorEmail !== input.email
+    ) {
+      throw conflict(
+        'IDEMPOTENCY_KEY_CONFLICT',
+        'Idempotency-Key was already used with different contribution details',
+      );
+    }
+    if (existing.authorizationUrl) {
+      return reply.status(201).send(creationResponse(existing));
+    }
+    if (
+      (contribution.status === 'initiated' ||
+        contribution.status === 'pending') &&
+      Date.now() - contribution.createdAt.getTime() > STALE_INIT_MS
+    ) {
+      // No checkout URL after 15 minutes: the original initialize
+      // died with its request (crash/deploy) and will never produce
+      // one. Abandon the rows and answer terminally so the client
+      // rotates its Idempotency-Key and a fresh attempt proceeds,
+      // instead of replaying into an endless 409. If Paystack did
+      // take money for this reference, a later verified
+      // charge.success still credits an abandoned contribution.
+      await getDb().transaction(async (tx) => {
+        await tx
+          .update(contributions)
+          .set({ status: 'abandoned', updatedAt: new Date() })
+          .where(
+            and(
+              eq(contributions.id, contribution.id),
+              eq(contributions.status, contribution.status),
+            ),
+          );
+        await tx
+          .update(paymentTransactions)
+          .set({ status: 'abandoned', updatedAt: new Date() })
+          .where(
+            and(
+              eq(paymentTransactions.contributionId, contribution.id),
+              eq(paymentTransactions.status, contribution.status),
+            ),
+          );
+      });
+      throw badGateway(
+        'PAYMENT_INIT_FAILED',
+        'Payment could not be started. Please try again with a new attempt.',
+      );
+    }
+    if (
+      contribution.status === 'failed' ||
+      contribution.status === 'abandoned'
+    ) {
+      // The original attempt failed to initialize; replaying the key
+      // must not silently start a second charge. A fresh attempt
+      // needs a fresh key.
+      throw badGateway(
+        'PAYMENT_INIT_FAILED',
+        'Payment could not be started. Please try again with a new attempt.',
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw conflict(
+        'IDEMPOTENCY_IN_PROGRESS',
+        'A request with this Idempotency-Key is in progress, please retry',
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+export async function contributionRoutes(app: FastifyInstance): Promise<void> {
+  app.post(
+    '/campaigns/:slug/contributions',
+    {
+      config: {
+        // Generous per-IP cap: Ghana mobile traffic sits behind shared
+        // NAT, so a tight limit would block real contributors. This
+        // still stops naive card-testing loops from one address.
+        rateLimit: { max: 20, timeWindow: '10 minutes' },
+      },
+    },
+    async (request, reply) => {
+      const { slug } = slugParams.parse(request.params);
+      const input = createContributionBody.parse(request.body);
+
+      const [campaign] = await getDb()
+        .select()
+        .from(campaigns)
+        .where(eq(campaigns.slug, slug))
+        .limit(1);
+      if (!campaign || campaign.status !== 'active') {
+        throw notFound('Campaign not found');
+      }
+      if (campaign.deadline && campaign.deadline.getTime() <= Date.now()) {
+        throw conflict(
+          'CAMPAIGN_DEADLINE_PASSED',
+          'This campaign has passed its deadline and no longer accepts contributions',
+        );
+      }
+
+      // Before creating any rows: unconfigured payments are a clean
+      // 503, never a half-created contribution.
+      if (!env.PAYSTACK_SECRET_KEY) {
+        throw serviceUnavailable(
+          'payments_not_configured',
+          'Payments are not configured yet. Please try again later.',
+        );
+      }
+
+      const headerKey = request.headers['idempotency-key'];
+      let idempotencyKey: string;
+      if (headerKey !== undefined) {
+        if (
+          typeof headerKey !== 'string' ||
+          headerKey.trim().length < 8 ||
+          headerKey.trim().length > 200
+        ) {
+          throw new ApiError(
+            400,
+            'BAD_REQUEST',
+            'Idempotency-Key must be between 8 and 200 characters',
+          );
+        }
+        // Scoped to the campaign so the same client key can be reused
+        // across campaigns without colliding.
+        idempotencyKey = `${campaign.id}:${headerKey.trim()}`;
+        const existing = await findByIdempotencyKey(idempotencyKey);
+        if (existing) return replayExisting(idempotencyKey, input, reply);
+      } else {
+        idempotencyKey = `auto:${randomUUID()}`;
+      }
+
+      const chargedPesewas = grossUpPesewas(input.amountPesewas);
+      const reference = `sl_${randomBytes(16).toString('hex')}`;
+
+      // Contribution + payment transaction first, in one DB
+      // transaction, so the webhook can always find our record of
+      // what was supposed to be charged. The unique idempotency key
+      // is the concurrent-duplicate guard.
+      const created = await getDb().transaction(async (tx) => {
+        const [contribution] = await tx
+          .insert(contributions)
+          .values({
+            campaignId: campaign.id,
+            reference,
+            idempotencyKey,
+            contributorName: input.name,
+            contributorPhone: input.phone,
+            contributorEmail: input.email,
+            isAnonymous: input.anonymous,
+            message: input.message ? input.message : null,
+            amountPesewas: input.amountPesewas,
+            chargedPesewas,
+            currency: 'GHS',
+            status: 'initiated',
+          })
+          .onConflictDoNothing({ target: contributions.idempotencyKey })
+          .returning();
+        if (!contribution) return undefined;
+        await tx.insert(paymentTransactions).values({
+          contributionId: contribution.id,
+          provider: 'paystack',
+          providerReference: reference,
+          status: 'initiated',
+          chargedPesewas,
+          currency: 'GHS',
+        });
+        return contribution;
+      });
+
+      if (!created) {
+        // Lost the concurrent-insert race on the idempotency key.
+        return replayExisting(idempotencyKey, input, reply);
+      }
+
+      let authorizationUrl: string;
+      try {
+        const initialized = await initializeTransaction({
+          email: input.email,
+          amountPesewas: chargedPesewas,
+          reference,
+          callbackUrl: `${env.PUBLIC_UI_URL.replace(/\/+$/, '')}/contribute/callback`,
+          metadata: { campaignId: campaign.id, contributionId: created.id },
+        });
+        authorizationUrl = initialized.authorizationUrl;
+        await getDb()
+          .update(paymentTransactions)
+          .set({
+            authorizationUrl,
+            rawResponse: {
+              authorization_url: initialized.authorizationUrl,
+              access_code: initialized.accessCode,
+            },
+            updatedAt: new Date(),
+          })
+          .where(eq(paymentTransactions.providerReference, reference));
+      } catch (error) {
+        // Mark both rows failed so nothing dangles as payable, log
+        // without secrets/PII, and return a clean generic error.
+        request.log.error(
+          {
+            reference,
+            err:
+              error instanceof PaystackError
+                ? error.message
+                : 'payment initialize failed',
+          },
+          'paystack initialize failed',
+        );
+        await getDb()
+          .update(contributions)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(
+            and(
+              eq(contributions.id, created.id),
+              eq(contributions.status, 'initiated'),
+            ),
+          );
+        await getDb()
+          .update(paymentTransactions)
+          .set({ status: 'failed', updatedAt: new Date() })
+          .where(
+            and(
+              eq(paymentTransactions.providerReference, reference),
+              eq(paymentTransactions.status, 'initiated'),
+            ),
+          );
+        throw badGateway(
+          'PAYMENT_INIT_FAILED',
+          'Payment could not be started. Please try again.',
+        );
+      }
+
+      return reply.status(201).send(
+        creationResponse({ contribution: created, authorizationUrl }),
+      );
+    },
+  );
+
+  // Public status for the callback page. Minimal by design: the
+  // reference is unguessable, but this still returns no name, phone,
+  // email, or message.
+  app.get(
+    '/contributions/:reference/status',
+    { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    async (request) => {
+      const { reference } = referenceParams.parse(request.params);
+      const [row] = await getDb()
+        .select({
+          status: contributions.status,
+          amountPesewas: contributions.amountPesewas,
+          createdAt: contributions.createdAt,
+          campaignTitle: campaigns.title,
+          campaignSlug: campaigns.slug,
+        })
+        .from(contributions)
+        .innerJoin(campaigns, eq(campaigns.id, contributions.campaignId))
+        .where(eq(contributions.reference, reference))
+        .limit(1);
+      if (!row) throw notFound('Contribution not found');
+      return {
+        status: row.status,
+        amountPesewas: Number(row.amountPesewas),
+        campaign: { title: row.campaignTitle, slug: row.campaignSlug },
+        createdAt: row.createdAt.toISOString(),
+      };
+    },
+  );
+
+  // ---- Admin --------------------------------------------------------
+  app.get(
+    '/admin/campaigns/:id/contributions',
+    { preHandler: [app.authenticate] },
+    async (request) => {
+      const idParsed = idParams.safeParse(request.params);
+      if (!idParsed.success) throw notFound('Campaign not found');
+      const [campaign] = await getDb()
+        .select({ id: campaigns.id })
+        .from(campaigns)
+        .where(eq(campaigns.id, idParsed.data.id))
+        .limit(1);
+      if (!campaign) throw notFound('Campaign not found');
+      return { contributions: await adminContributions(campaign.id) };
+    },
+  );
+}
