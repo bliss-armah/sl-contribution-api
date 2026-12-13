@@ -1,19 +1,21 @@
 import type { FastifyBaseLogger } from 'fastify';
-import { env } from '../config/env.js';
+import { env, receiptFromEmail } from '../config/env.js';
 import { formatGhs } from './money.js';
 
 /**
  * Contributor receipts: Arkesel SMS + Resend email, each only when
- * its key is configured. Unconfigured channels log "receipt skipped,
- * not configured" with the reference only (no personal data) and send
- * nothing; receipts are never fake-sent.
+ * fully configured (SMS needs ARKESEL_API_KEY + ARKESEL_SENDER_ID,
+ * email needs RESEND_API_KEY + RECEIPT_FROM_EMAIL). Unconfigured
+ * channels log "receipt skipped, not configured" with the reference
+ * only (no personal data) and send nothing; receipts are never
+ * fake-sent.
  *
  * Receipt content is minimal because the phone/email are unverified
- * typed values: amount, campaign title, reference. Nothing else.
+ * typed values: amount, campaign title, reference, date. Nothing else.
  *
- * This function never throws: it runs after the payment-success
+ * sendReceipts never throws: it runs after the payment-success
  * transaction has committed, and a receipt failure must not roll
- * back or mask a successful payment.
+ * back or mask a successful payment. Failures log the reference only.
  */
 
 const RECEIPT_TIMEOUT_MS = 5_000;
@@ -26,6 +28,60 @@ export interface ReceiptInput {
   contributorName: string;
   contributorPhone: string;
   contributorEmail: string | null;
+  /** When the payment was confirmed; defaults to now. */
+  paidAt?: Date;
+}
+
+function formatReceiptDate(date: Date): string {
+  // Ghana time, explicit zone so a UTC server does not print a date
+  // the contributor would not recognise.
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Accra',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+}
+
+export function buildSmsReceipt(input: ReceiptInput): string {
+  const date = formatReceiptDate(input.paidAt ?? new Date());
+  return (
+    `Star Legends: your contribution of ${formatGhs(input.amountPesewas)} ` +
+    `to "${input.campaignTitle}" was received on ${date}. ` +
+    `Ref: ${input.reference}. Thank you.`
+  );
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export function buildEmailReceipt(input: ReceiptInput): {
+  subject: string;
+  text: string;
+  html: string;
+} {
+  const date = formatReceiptDate(input.paidAt ?? new Date());
+  const amount = formatGhs(input.amountPesewas);
+  const subject = `Contribution received: ${input.campaignTitle}`;
+  const text =
+    `Hello ${input.contributorName},\n\n` +
+    `Your contribution of ${amount} to "${input.campaignTitle}" ` +
+    `was received on ${date}.\n` +
+    `Reference: ${input.reference}\n\n` +
+    `Thank you for supporting this cause.\nStar Legends`;
+  const html =
+    `<p>Hello ${escapeHtml(input.contributorName)},</p>` +
+    `<p>Your contribution of <strong>${escapeHtml(amount)}</strong> to ` +
+    `&quot;${escapeHtml(input.campaignTitle)}&quot; was received on ` +
+    `${escapeHtml(date)}.</p>` +
+    `<p>Reference: ${escapeHtml(input.reference)}</p>` +
+    `<p>Thank you for supporting this cause.<br>Star Legends</p>`;
+  return { subject, text, html };
 }
 
 async function sendSmsReceipt(input: ReceiptInput): Promise<void> {
@@ -36,10 +92,8 @@ async function sendSmsReceipt(input: ReceiptInput): Promise<void> {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      sender: env.ARKESEL_SENDER_ID ?? 'StarLegends',
-      message:
-        `Star Legends: your contribution of ${formatGhs(input.amountPesewas)} ` +
-        `to "${input.campaignTitle}" was received. Ref: ${input.reference}. Thank you.`,
+      sender: env.ARKESEL_SENDER_ID as string,
+      message: buildSmsReceipt(input),
       recipients: [input.contributorPhone],
     }),
     signal: AbortSignal.timeout(RECEIPT_TIMEOUT_MS),
@@ -50,6 +104,7 @@ async function sendSmsReceipt(input: ReceiptInput): Promise<void> {
 }
 
 async function sendEmailReceipt(input: ReceiptInput): Promise<void> {
+  const email = buildEmailReceipt(input);
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -57,14 +112,11 @@ async function sendEmailReceipt(input: ReceiptInput): Promise<void> {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      from: env.RESEND_FROM_EMAIL as string,
+      from: receiptFromEmail as string,
       to: [input.contributorEmail],
-      subject: `Contribution received: ${input.campaignTitle}`,
-      text:
-        `Hello ${input.contributorName},\n\n` +
-        `Your contribution of ${formatGhs(input.amountPesewas)} to ` +
-        `"${input.campaignTitle}" was received.\n` +
-        `Reference: ${input.reference}\n\nThank you.\nStar Legends`,
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
     }),
     signal: AbortSignal.timeout(RECEIPT_TIMEOUT_MS),
   });
@@ -79,7 +131,7 @@ export async function sendReceipts(
 ): Promise<void> {
   const jobs: Array<{ channel: string; run: () => Promise<void> }> = [];
 
-  if (env.ARKESEL_API_KEY) {
+  if (env.ARKESEL_API_KEY && env.ARKESEL_SENDER_ID) {
     jobs.push({ channel: 'sms', run: () => sendSmsReceipt(input) });
   } else {
     log.info(
@@ -88,7 +140,7 @@ export async function sendReceipts(
     );
   }
 
-  if (env.RESEND_API_KEY && env.RESEND_FROM_EMAIL && input.contributorEmail) {
+  if (env.RESEND_API_KEY && receiptFromEmail && input.contributorEmail) {
     jobs.push({ channel: 'email', run: () => sendEmailReceipt(input) });
   } else {
     log.info(

@@ -209,3 +209,197 @@ export function verifyWebhookSignature(
   if (provided.length !== expected.length) return false;
   return timingSafeEqual(provided, expected);
 }
+
+export interface RefundResult {
+  /** Paystack refund id (numeric upstream, kept as string). */
+  providerRefundId: string | null;
+  /** Reference Paystack returned for the refund, when it sends one. */
+  providerRefundReference: string | null;
+  /** Amount Paystack says it will return, integer pesewas, if present. */
+  amountPesewas: number | null;
+  /** Provider-side state: pending | processing | needs-attention |
+   * processed | failed (POST /refund only queues; processed is
+   * confirmed later by webhook or by fetching the refund). */
+  status: string;
+  /** Transaction (contribution) reference, when the payload carries it. */
+  transactionReference: string | null;
+}
+
+function parseRefund(data: Record<string, unknown>): RefundResult {
+  const id = data.id;
+  const amount = data.amount;
+  const transaction = data.transaction;
+  let transactionReference: string | null = null;
+  if (
+    typeof transaction === 'object' &&
+    transaction !== null &&
+    typeof (transaction as Record<string, unknown>).reference === 'string'
+  ) {
+    transactionReference = (transaction as Record<string, unknown>)
+      .reference as string;
+  } else if (typeof data.transaction_reference === 'string') {
+    transactionReference = data.transaction_reference;
+  }
+  return {
+    providerRefundId:
+      typeof id === 'number' || typeof id === 'string' ? String(id) : null,
+    providerRefundReference:
+      typeof data.reference === 'string' && data.reference.length > 0
+        ? data.reference
+        : null,
+    amountPesewas:
+      typeof amount === 'number' && Number.isSafeInteger(amount)
+        ? amount
+        : null,
+    status: typeof data.status === 'string' ? data.status : '',
+    transactionReference,
+  };
+}
+
+/**
+ * Queue a refund for a transaction: POST /refund
+ * { transaction: reference, amount: chargedPesewas, reference }.
+ * `reference` is OUR stable per-refund-row idempotency reference
+ * (refunds.provider_reference), sent unchanged on every attempt so a
+ * retry after a timeout/409 can never create a second refund.
+ * Full-charge refund: the contributor covered the fee on top, so they
+ * get the whole charge back. Paystack keeps its processing fee; that
+ * sunk cost is the platform's (see lib/refunds.ts).
+ *
+ * This call only QUEUES the refund (status pending/processing). It
+ * is NOT final: finalization waits for the matched
+ * refund.processed webhook or the refund sweeper's fetch.
+ */
+export async function createRefund(input: {
+  reference: string;
+  refundReference: string;
+  amountPesewas: number;
+}): Promise<RefundResult> {
+  const body = (await paystackFetch('/refund', {
+    method: 'POST',
+    body: JSON.stringify({
+      transaction: input.reference,
+      amount: input.amountPesewas,
+      reference: input.refundReference,
+    }),
+  })) as { data?: Record<string, unknown> };
+  return parseRefund(body.data ?? {});
+}
+
+/**
+ * Fetch one refund: GET /refund/:idOrReference. Accepts the provider
+ * refund id or our stable refund reference; used after a 409
+ * duplicate and by the refund sweeper to resolve queued/ambiguous
+ * refunds without creating a second one.
+ */
+export async function fetchRefund(
+  idOrReference: string,
+): Promise<RefundResult> {
+  const body = (await paystackFetch(
+    `/refund/${encodeURIComponent(idOrReference)}`,
+    { method: 'GET' },
+  )) as { data?: Record<string, unknown> };
+  return parseRefund(body.data ?? {});
+}
+
+export interface PaystackRefund extends RefundResult {
+  providerRefundId: string | null;
+}
+
+export interface RefundPage {
+  refunds: PaystackRefund[];
+  page: number;
+  pageCount: number | null;
+  total: number | null;
+}
+
+/**
+ * One page of GET /refund (newest first upstream). Used by
+ * reconciliation to compare processed refund objects against local
+ * refunded contributions; the caller caps pages walked. Read-only.
+ */
+export async function listRefunds(input: {
+  page: number;
+  perPage: number;
+}): Promise<RefundPage> {
+  const body = (await paystackFetch(
+    `/refund?page=${input.page}&perPage=${input.perPage}`,
+    { method: 'GET' },
+  )) as { data?: unknown; meta?: Record<string, unknown> };
+
+  const rows = Array.isArray(body.data) ? body.data : [];
+  const refunds: PaystackRefund[] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) continue;
+    refunds.push(parseRefund(row as Record<string, unknown>));
+  }
+  const meta = body.meta ?? {};
+  return {
+    refunds,
+    page: input.page,
+    pageCount: typeof meta.pageCount === 'number' ? meta.pageCount : null,
+    total: typeof meta.total === 'number' ? meta.total : null,
+  };
+}
+
+export interface PaystackTransaction {
+  reference: string;
+  status: string;
+  amountPesewas: number;
+  feesPesewas: number | null;
+  currency: string;
+}
+
+export interface TransactionPage {
+  transactions: PaystackTransaction[];
+  page: number;
+  pageCount: number | null;
+  total: number | null;
+}
+
+/**
+ * One page of GET /transaction (newest first upstream). Used by
+ * reconciliation; the caller caps how many pages it walks and filters
+ * to our sl_* references. Read-only.
+ */
+export async function listTransactions(input: {
+  page: number;
+  perPage: number;
+}): Promise<TransactionPage> {
+  const body = (await paystackFetch(
+    `/transaction?page=${input.page}&perPage=${input.perPage}`,
+    { method: 'GET' },
+  )) as { data?: unknown; meta?: Record<string, unknown> };
+
+  const rows = Array.isArray(body.data) ? body.data : [];
+  const transactions: PaystackTransaction[] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) continue;
+    const record = row as Record<string, unknown>;
+    if (typeof record.reference !== 'string') continue;
+    const amount = record.amount;
+    const fees = record.fees;
+    transactions.push({
+      reference: record.reference,
+      status: typeof record.status === 'string' ? record.status : '',
+      amountPesewas:
+        typeof amount === 'number' && Number.isSafeInteger(amount)
+          ? amount
+          : -1,
+      feesPesewas:
+        typeof fees === 'number' && Number.isSafeInteger(fees) && fees >= 0
+          ? fees
+          : null,
+      currency: typeof record.currency === 'string' ? record.currency : '',
+    });
+  }
+
+  const meta = body.meta ?? {};
+  return {
+    transactions,
+    page: input.page,
+    pageCount:
+      typeof meta.pageCount === 'number' ? meta.pageCount : null,
+    total: typeof meta.total === 'number' ? meta.total : null,
+  };
+}

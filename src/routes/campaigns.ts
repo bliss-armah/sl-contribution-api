@@ -8,8 +8,10 @@ import {
   getCampaignById,
   getCampaignBySlug,
   listCampaigns,
+  listCampaignsPage,
   uniqueSlug,
 } from '../lib/campaigns.js';
+import { parsePagination } from '../lib/pagination.js';
 import { recentContributors } from '../lib/contributions.js';
 import { notFound } from '../lib/errors.js';
 
@@ -76,8 +78,15 @@ export async function campaignRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/admin/campaigns',
     { preHandler: [app.authenticate] },
-    async () => {
-      return { campaigns: await listCampaigns('admin') };
+    async (request) => {
+      const pagination = parsePagination(request.query);
+      const { campaigns: rows, total } = await listCampaignsPage(pagination);
+      return {
+        campaigns: rows,
+        total,
+        limit: pagination.limit,
+        offset: pagination.offset,
+      };
     },
   );
 

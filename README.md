@@ -51,6 +51,9 @@ npm start           # node dist/index.js
 npm run typecheck   # tsc --noEmit
 npm run db:generate # generate a migration from src/db/schema.ts
 npm run db:migrate  # apply migrations (needs DATABASE_URL)
+npm run reconcile   # read-only ledger vs Paystack transaction list
+npm run sweep:pending # re-verify stale pending contributions + resolve stale processing refunds
+npm run sweep:refunds # resolve stale processing refunds only
 ```
 
 ## Endpoints
@@ -82,9 +85,19 @@ successful contributions, never stored counters.
 | GET | `/campaigns/:slug` | - | `{ campaign }` incl. `recentContributors` (latest 20 successful, anonymous masked, no phone/email); 404 unless active |
 | POST | `/campaigns/:slug/contributions` | - | Start a contribution; see below. Rate-limited |
 | GET | `/contributions/:reference/status` | - | `{ status, amountPesewas, campaign: { title, slug }, createdAt }`; no personal data |
-| POST | `/webhooks/paystack` | Paystack signature | `charge.success` / `charge.failed`; verified server-to-server before anything counts as paid |
-| GET | `/admin/campaigns/:id/contributions` | Bearer | Full list incl. name/phone/email/fee, newest first |
-| GET | `/admin/campaigns` | Bearer | all statuses, newest first |
+| POST | `/webhooks/paystack` | Paystack signature | `charge.success`/`charge.failed` (verified server-to-server), `charge.dispute.create`/`.resolve` (recorded, never auto-reversed), `refund.pending`/`.processing`/`.needs-attention` (record provider state), `refund.processed`/`.failed` (finalize/fail only a matched processing refund; anything else audit-flagged); unknown events 200 ignored |
+| GET | `/settings` | - | `{ contributionsEnabled }` (kill switch state) |
+| GET | `/admin/campaigns/:id/contributions` | Bearer | Paginated (`limit`/`offset`, default 50 max 200, `total`); phone/email masked |
+| GET | `/admin/contributions/:id/reveal` | Bearer | Full phone/email for one contribution; audit-logged |
+| GET | `/admin/campaigns` | Bearer | all statuses, newest first, paginated with `total` |
+| GET/PATCH | `/admin/settings` | Bearer | Kill switch `{ contributionsEnabled }`; PATCH audit-logged |
+| GET | `/admin/dashboard` | Bearer | Totals: raised (successful intended), counts, pending refunds, kill switch |
+| GET | `/admin/audit` | Bearer | Paginated audit entries with actor email |
+| POST | `/admin/contributions/:id/refund-requests` | Bearer | Maker: request refund `{ reason }` (successful only) |
+| POST | `/admin/refund-requests/:id/approve` | Bearer | Checker (must differ from maker): queues the Paystack refund; row stays `processing` until Paystack confirms |
+| POST | `/admin/refund-requests/:id/reject` | Bearer | Reject a pending request `{ reason }` |
+| GET | `/admin/refund-requests` | Bearer | Paginated, optional `status` filter, maker/checker emails |
+| GET | `/admin/reconciliation` | Bearer | Read-only ledger vs Paystack report; `{ configured: false }` without a secret key |
 | POST | `/admin/campaigns` | Bearer | 201 `{ campaign }`; slug auto-generated from title |
 | PATCH | `/admin/campaigns/:id` | Bearer | partial update; slug never changes |
 
@@ -111,6 +124,132 @@ be in the future), optional `status`
 (`draft`|`active`|`paused`|`closed`, default `draft`), `photoUrl`,
 `category`. PATCH accepts any subset of the same fields.
 
+## Phase 3: admin tools, refunds, reconciliation
+
+**Kill switch.** `PATCH /admin/settings { "contributionsEnabled": false }`
+pauses all new contributions instantly: the contribute endpoint returns
+503 `contributions_paused` before creating any rows or calling Paystack.
+Default is enabled (no settings row needed). A settings row with a
+malformed (non-boolean) value fails **closed** (paused) and is
+audit-flagged, never read as open. Toggles are audit-logged.
+The public `GET /settings` exposes only this boolean so the UI can hide
+the contribute form. In-flight payments already at Paystack still credit
+via webhook/sweeper; the switch stops new initiations, it does not strand
+money already taken.
+
+**Second admin (required for refunds).** Refunds are maker-checker: the
+admin who requests a refund can never approve it (403). Seed a second
+admin before you need one:
+
+```bash
+ADMIN_EMAIL=second@example.com ADMIN_PASSWORD='...' ADMIN_NAME='Second Admin' npm run seed:admin
+```
+
+`seed:admin` is idempotent per email, so this creates/updates that
+account without touching the first. Disabling an admin
+(`admins.is_active = false`) cuts access on the next request, not at
+token expiry: every admin request re-checks the admin row in the DB.
+
+**Refunds.** Request (maker) -> approve (checker) -> Paystack
+`POST /refund` for the full charged amount, so the contributor gets the
+whole charge back including the grossed-up fee they covered (GHc101.99
+back on a GHc100 contribution). Paystack keeps its processing fee on
+refunds: Star Legends absorbs that fee, recorded on the refund row
+(`feeKeptPesewas`) and left standing in the ledger; it is never deducted
+from the contributor. `POST /refund` only **queues** the refund
+(pending/processing at Paystack), so approval leaves the row
+`processing` with the provider refund id and our stable refund
+reference stored, and does **not** flip the contribution, ledger, or
+campaign raised. Finalization (contribution -> refunded, ledger
+reversal `refund (-charged)` + `net_reversal (-net)`, raised drops)
+happens only when Paystack confirms: a `refund.processed` webhook that
+matches the stored provider id/reference **and** the amount on a
+`processing` row, or the refund sweeper fetching the refund and finding
+it processed. A webhook for a pending/failed row, an unmatched webhook,
+or an amount mismatch is audit-flagged only; it can never bypass
+maker-checker. `refund.pending`/`.processing`/`.needs-attention`
+webhooks record the provider state; `refund.failed` moves only a
+matched processing row to `failed`. Approval claims the row atomically
+(pending/failed -> processing) before the provider call, so concurrent
+approves cannot double-refund; approving a processed refund is an
+idempotent no-op. Every attempt sends the row's stable
+`provider_reference` (`sl_refund_...`) as the refund `reference`: a 409
+duplicate fetches the existing refund by that reference and adopts its
+state, a timeout/ambiguous outcome stays `processing` for the sweeper
+(never `failed`, never a second refund), and a definitive refusal
+marks `failed` (retryable by approving again, same reference) with no
+ledger reversal. A provider response whose amount differs from the
+refund amount is `failed` + audit, never finalized. Rejected requests
+free the contribution for a fresh request; a failed one must be
+retried, not duplicated.
+
+**Reconciliation.** `GET /admin/reconciliation` or `npm run reconcile`
+compares successful+refunded contributions against Paystack's
+transaction list **and** refund list (our `sl_*` references, 100/page
+each, capped at 20 pages each with `truncated: true` when either cap
+bites). Paystack marks a refunded transaction `reversed` while the
+reversal is in flight: that is accepted for locally refunded
+contributions and while a local refund is still processing (reversal
+pending is expected, not a mismatch), and flagged
+`refunded_in_paystack_not_local` against a local success with no
+processing refund. Processed Paystack refund objects carrying our
+refund reference must be reflected as local processed refunds
+(`paystack_refund_not_local`), and local processed refunds must appear
+at Paystack (`local_refund_missing_in_paystack`). Other mismatches:
+credited locally but missing/not-success at Paystack, amount mismatch,
+fee mismatch over 1 pesewa, Paystack success never credited locally.
+Read-only; it never fixes anything. Script exit codes: 0 clean and
+complete, 2 mismatches, **3 truncated comparison (even with zero
+mismatches; takes precedence over 2)**, 1 not configured/error. Run it
+daily from cron and alert on non-zero.
+
+**Lost-webhook + refund sweepers.** `npm run sweep:pending` re-verifies
+initiated/pending contributions older than `SWEEP_MIN_AGE_MINUTES`
+(default 10) and credits through the same shared credit path as the
+webhook, marks failed/abandoned when Paystack says so, and leaves
+pending/transient rows for the next run. It also resolves stale
+`processing` refunds (queued at Paystack, webhook lost, approve timed
+out, or API crashed mid-approve) by fetching each from Paystack by its
+stable reference and finalizing/failing through the same guarded path
+as the webhook; `npm run sweep:refunds` runs that half alone. The
+refund sweeper never creates a refund, so recovery cannot
+double-refund. Idempotent; run from cron (e.g. every 15 minutes).
+Summaries are counts only.
+
+**PII.** Admin contribution lists mask phone (`233•••1234`) and email
+(`a•••@example.com`) and are paginated (default 50, max 200, with
+`total`), as are admin campaigns, refund requests, and the audit list.
+Full phone/email come only from `GET /admin/contributions/:id/reveal`,
+and every reveal writes an audit entry naming the admin; if the audit
+write fails, the reveal fails closed and returns no PII.
+
+**Abuse limits.** Contribute is rate-limited per IP (default 10/hour)
+and per phone (default 5/hour), env-tunable via
+`CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR` / `CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR`,
+returning 429 `RATE_LIMITED`. Both limiters are in-memory/per-process in
+v1: with multiple API instances the effective limit multiplies. Move to
+a shared store before scaling out. Ghana mobile NAT may justify raising
+the IP limit; the phone limit is the tighter control.
+
+**Config guards.** Boot fails loud (field names only, never values) on:
+production with a non-`sk_live_` Paystack secret, a live secret outside
+production, non-https `PUBLIC_UI_URL` in production, or
+`PAYSTACK_API_BASE_URL` outside the allowlist (`https://api.paystack.co`,
+plus localhost mocks outside production only). The secret key is sent as
+a Bearer token to that origin, so it must never point anywhere else.
+`TRUST_PROXY` defaults to false: `X-Forwarded-For` only decides
+`request.ip` when it is set true behind a real proxy.
+
+**Disputes.** `charge.dispute.create`/`.resolve` webhooks are recorded
+in `disputes` and audit-logged. A dispute never auto-reverses the
+ledger; `resolved_lost` is reconciled by an admin (refund flow or manual
+adjustment), because the money movement timing is Paystack's, not ours.
+
+**Receipts.** SMS needs `ARKESEL_API_KEY` + `ARKESEL_SENDER_ID`; email
+needs `RESEND_API_KEY` + `RECEIPT_FROM_EMAIL` (`RESEND_FROM_EMAIL` still
+accepted). Unconfigured channels log skipped with the reference only and
+send nothing. Receipt failures never roll back a payment.
+
 ## Money rules
 
 - All amounts are **integer pesewas**. Never floats, never cedis.
@@ -131,6 +270,8 @@ be in the future), optional `status`
   Paystack's actuals, not estimates.
 - Keep-what-you-raise: no automatic refunds if a target is missed.
   Refunds are admin-only, maker-checker approved, and ledger-adjusted.
+  The contributor is refunded the full charge; Paystack keeps its fee,
+  which the platform absorbs (see Phase 3 above).
 - Overfunding past the target is allowed; an admin closes a drive manually.
 
 ## Layout
@@ -145,6 +286,14 @@ src/
   lib/paystack.ts   Paystack initialize/verify + webhook signature check
   lib/receipts.ts   Arkesel SMS / Resend email receipts (config-gated)
   lib/contributions.ts Recent-contributor + admin contribution queries
+  lib/credit.ts      Shared verified-payment credit path (webhook + sweeper)
+  lib/refunds.ts     Refund finalization + ledger reversal
+  lib/reconciliation.ts Ledger vs Paystack comparison (read-only)
+  lib/sweep.ts       Lost-webhook sweeper
+  lib/settings.ts    Platform settings / kill switch
+  lib/pagination.ts  Bounded limit/offset parsing
+  lib/pii.ts         Phone/email masking for admin lists
+  lib/rate-limit.ts  In-memory per-phone contribute limiter
   lib/auth.ts       JWT payload types + authenticate preHandler
   lib/campaigns.ts  Slug generation, campaign queries + response shape
   lib/errors.ts     Consistent error shape + handler
@@ -152,8 +301,13 @@ src/
   routes/auth.ts    Admin login / me
   routes/campaigns.ts Public + admin campaign endpoints
   routes/contributions.ts Contribute, status, admin contribution list
-  routes/webhooks.ts Paystack webhook (raw-body signature, verify, ledger)
+  routes/webhooks.ts Paystack webhook (raw-body signature, verify, ledger, disputes/refunds)
+  routes/admin.ts    Settings, dashboard, audit, reconciliation endpoints
+  routes/refunds.ts  Maker-checker refund endpoints
   scripts/seed-admin.ts  npm run seed:admin
+  scripts/reconcile.ts   npm run reconcile
+  scripts/sweep-pending.ts npm run sweep:pending (contributions + refunds)
+  scripts/sweep-refunds.ts npm run sweep:refunds
 docker-compose.yml  Local Postgres 16 for development
 drizzle.config.ts   Migration config
 .env.example        Required environment variables (placeholders only)

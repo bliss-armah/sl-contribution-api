@@ -4,7 +4,9 @@ import { auditLog } from '../db/schema.js';
 
 /**
  * Best-effort audit trail for admin actions. A failed audit insert is
- * logged loudly but never fails the request it describes.
+ * logged loudly but never fails the request it describes; callers
+ * that must fail closed without an audit record (PII reveal) check
+ * the boolean result.
  */
 export async function writeAudit(
   request: FastifyRequest,
@@ -15,7 +17,7 @@ export async function writeAudit(
     entityId?: string;
     metadata?: Record<string, unknown>;
   },
-): Promise<void> {
+): Promise<boolean> {
   try {
     await getDb().insert(auditLog).values({
       adminId: entry.adminId,
@@ -27,7 +29,9 @@ export async function writeAudit(
     });
   } catch (error) {
     request.log.error({ err: error, action: entry.action }, 'audit log write failed');
+    return false;
   }
+  return true;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { getDb } from '../db/index.js';
 import { campaigns, contributions, type Campaign } from '../db/schema.js';
+import type { Pagination } from './pagination.js';
 
 /** Public/API shape of a campaign. Amounts are integer pesewas (numbers). */
 export interface CampaignResponse {
@@ -80,6 +81,23 @@ export async function listCampaigns(
           .orderBy(desc(campaigns.createdAt))
       : await query.orderBy(desc(campaigns.createdAt));
   return rows.map(toResponse);
+}
+
+/** Paginated admin campaign list with total (Phase 3). */
+export async function listCampaignsPage(
+  pagination: Pagination,
+): Promise<{ campaigns: CampaignResponse[]; total: number }> {
+  const [countRow] = await getDb()
+    .select({ total: sql<number>`count(*)::int` })
+    .from(campaigns);
+  const rows = await campaignQuery()
+    .orderBy(desc(campaigns.createdAt))
+    .limit(pagination.limit)
+    .offset(pagination.offset);
+  return {
+    campaigns: rows.map(toResponse),
+    total: Number(countRow?.total ?? 0),
+  };
 }
 
 export async function getCampaignBySlug(

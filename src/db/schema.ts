@@ -57,14 +57,39 @@ export const ledgerEntryType = pgEnum('ledger_entry_type', [
   'gross', // full charged amount, positive
   'provider_fee', // Paystack fee, negative
   'net', // amount credited to the drive, positive
-  'refund', // money returned to contributor, negative
+  'refund', // money returned to contributor, negative (full charged amount)
+  // Reversal of the 'net' credit when a contribution is refunded,
+  // negative. A refund writes refund (-charged) + net_reversal (-net);
+  // the provider_fee entry stays: Paystack keeps its fee on refunds, so
+  // the fee is a sunk cost and the platform is out exactly that fee.
+  // See lib/refunds.ts for the full accounting note.
+  'net_reversal',
 ]);
 
+/**
+ * Maker-checker refund lifecycle (Phase 3):
+ * pending (requested, awaiting a second admin) -> processing (claimed
+ * by the approver; POST /refund only QUEUES at Paystack, so the row
+ * stays processing until a matched refund.processed webhook or the
+ * refund sweeper confirms) -> processed | failed.
+ * failed is retryable: approve again re-claims it. rejected is terminal
+ * (the checker said no). 'approved' is kept for parity with the state
+ * machine spec; the claim transition goes straight pending->processing
+ * so approval and the provider call cannot drift apart.
+ */
 export const refundStatus = pgEnum('refund_status', [
   'pending',
+  'approved',
   'processing',
-  'success',
+  'processed',
+  'rejected',
   'failed',
+]);
+
+export const disputeStatus = pgEnum('dispute_status', [
+  'open',
+  'resolved_won',
+  'resolved_lost',
 ]);
 
 const timestamps = {
@@ -246,23 +271,111 @@ export const refunds = pgTable(
     paymentTransactionId: uuid('payment_transaction_id').references(
       () => paymentTransactions.id,
     ),
+    // Full charged amount returned to the contributor (contributor
+    // covered the fee on top, so they get the whole charge back; the
+    // fee Paystack keeps comes out of the platform, see feeKeptPesewas).
     amountPesewas: bigint('amount_pesewas', { mode: 'number' }).notNull(),
+    // Original provider fee Paystack kept on the refund (sunk cost),
+    // recorded at processing time from the payment transaction actuals.
+    feeKeptPesewas: bigint('fee_kept_pesewas', { mode: 'number' }),
+    providerRefundId: text('provider_refund_id'),
+    // OUR stable idempotency reference for this refund row, generated
+    // at request time and sent as `reference` on every POST /refund
+    // attempt (including retries after a failure). Paystack dedupes /
+    // 409s on it, and the refund sweeper fetches by it, so a timeout
+    // after Paystack acted can never become a second refund.
+    providerReference: text('provider_reference').unique(),
+    // Reference Paystack returned for the refund, when it sends one
+    // (may echo providerReference). Webhooks must match the stored
+    // provider id and/or one of these references to finalize.
     providerRefundReference: text('provider_refund_reference').unique(),
+    // Last provider-side state reported for a queued refund
+    // (pending | processing | needs-attention | processed | failed).
+    // Informational: local `status` stays 'processing' until a
+    // matched refund.processed webhook or the refund sweeper
+    // finalizes; POST /refund only queues.
+    providerStatus: text('provider_status'),
     status: refundStatus('status').notNull().default('pending'),
     reason: text('reason').notNull(),
-    // Maker-checker: one admin initiates, another approves.
+    rejectReason: text('reject_reason'),
+    // Generic provider failure note (no secrets/PII); status 'failed'
+    // is retryable via approve again.
+    failureReason: text('failure_reason'),
+    // Maker-checker: one admin requests, a DIFFERENT admin approves
+    // (enforced in the route and by the check constraint below).
     initiatedByAdminId: uuid('initiated_by_admin_id')
       .notNull()
       .references(() => admins.id),
     approvedByAdminId: uuid('approved_by_admin_id').references(
       () => admins.id,
     ),
+    rejectedByAdminId: uuid('rejected_by_admin_id').references(
+      () => admins.id,
+    ),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
     completedAt: timestamp('completed_at', { withTimezone: true }),
     ...timestamps,
   },
   (table) => [
     index('refunds_contribution_idx').on(table.contributionId),
+    index('refunds_status_idx').on(table.status),
     check('refunds_amount_positive', sql`${table.amountPesewas} > 0`),
+    check(
+      'refunds_maker_checker_differ',
+      sql`${table.approvedByAdminId} IS NULL OR ${table.approvedByAdminId} <> ${table.initiatedByAdminId}`,
+    ),
+    // At most one live/completed refund per contribution, enforced by
+    // the database so two admins racing a request cannot both create
+    // one. 'failed' blocks too: it is retryable through approve, so a
+    // second request beside it would be a double-refund hazard. Only
+    // 'rejected' frees the contribution for a fresh request.
+    uniqueIndex('refunds_one_live_per_contribution_uidx')
+      .on(table.contributionId)
+      .where(
+        sql`${table.status} IN ('pending', 'approved', 'processing', 'processed', 'failed')`,
+      ),
+  ],
+);
+
+/**
+ * Platform-wide settings (Phase 3 kill switch). Key/value jsonb so new
+ * toggles do not need a migration each. Known keys:
+ * - 'contributions_enabled': boolean. Absent row = enabled (default).
+ */
+export const platformSettings = pgTable('platform_settings', {
+  key: text('key').primaryKey(),
+  value: jsonb('value').notNull(),
+  updatedByAdminId: uuid('updated_by_admin_id').references(() => admins.id),
+  ...timestamps,
+});
+
+/**
+ * Paystack charge disputes (chargebacks), recorded from webhooks.
+ * Recording only: a dispute create never auto-reverses the ledger;
+ * admins decide, and resolved_lost is reconciled by hand/refund flow.
+ */
+export const disputes = pgTable(
+  'disputes',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    provider: text('provider').notNull().default('paystack'),
+    providerDisputeId: text('provider_dispute_id').unique(),
+    transactionReference: text('transaction_reference'),
+    contributionId: uuid('contribution_id').references(
+      () => contributions.id,
+    ),
+    amountPesewas: bigint('amount_pesewas', { mode: 'number' }),
+    currency: text('currency').notNull().default('GHS'),
+    reason: text('reason'),
+    status: disputeStatus('status').notNull().default('open'),
+    resolution: text('resolution'),
+    raw: jsonb('raw'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [
+    index('disputes_reference_idx').on(table.transactionReference),
+    index('disputes_status_idx').on(table.status),
   ],
 );
 
@@ -324,5 +437,7 @@ export type Contribution = typeof contributions.$inferSelect;
 export type PaymentTransaction = typeof paymentTransactions.$inferSelect;
 export type LedgerEntry = typeof ledgerEntries.$inferSelect;
 export type Refund = typeof refunds.$inferSelect;
+export type PlatformSetting = typeof platformSettings.$inferSelect;
+export type Dispute = typeof disputes.$inferSelect;
 export type WebhookEvent = typeof webhookEvents.$inferSelect;
 export type AuditLogEntry = typeof auditLog.$inferSelect;

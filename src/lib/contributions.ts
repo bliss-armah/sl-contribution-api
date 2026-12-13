@@ -1,10 +1,12 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '../db/index.js';
 import { contributions, paymentTransactions } from '../db/schema.js';
+import type { Pagination } from './pagination.js';
+import { maskEmail, maskPhone } from './pii.js';
 
 /**
  * Read models for contributions. Public shapes never carry phone or
- * email; the admin shape is the only one that does.
+ * email; the admin shape carries them masked (reveal is audited).
  */
 
 export interface RecentContributor {
@@ -56,7 +58,9 @@ export interface AdminContribution {
   id: string;
   reference: string;
   name: string;
+  /** Masked (233•••1234); full value via the audited reveal endpoint. */
   phone: string;
+  /** Masked (a•••@example.com); full value via reveal. */
   email: string | null;
   anonymous: boolean;
   message: string | null;
@@ -75,70 +79,80 @@ export interface AdminContribution {
   paidAt: string | null;
 }
 
-/** Full contribution list for admins, newest first. */
+/**
+ * Admin contribution list for one campaign, newest first, paginated.
+ * Phone/email are MASKED here by default (Phase 3); full values come
+ * only from GET /admin/contributions/:id/reveal, which audit-logs
+ * every reveal. A list view must never be a PII harvesting surface.
+ */
 export async function adminContributions(
   campaignId: string,
-): Promise<AdminContribution[]> {
-  const rows = await getDb()
-    .select({
-      id: contributions.id,
-      reference: contributions.reference,
-      contributorName: contributions.contributorName,
-      contributorPhone: contributions.contributorPhone,
-      contributorEmail: contributions.contributorEmail,
-      isAnonymous: contributions.isAnonymous,
-      message: contributions.message,
-      amountPesewas: contributions.amountPesewas,
-      chargedPesewas: contributions.chargedPesewas,
-      feePesewas: paymentTransactions.providerFeePesewas,
-      status: contributions.status,
-      createdAt: contributions.createdAt,
-      paidAt: contributions.paidAt,
-    })
+  pagination: Pagination,
+): Promise<{ contributions: AdminContribution[]; total: number }> {
+  const [countRow] = await getDb()
+    .select({ total: sql<number>`count(*)::int` })
     .from(contributions)
-    .leftJoin(
-      paymentTransactions,
-      eq(paymentTransactions.contributionId, contributions.id),
-    )
+    .where(eq(contributions.campaignId, campaignId));
+  const total = Number(countRow?.total ?? 0);
+
+  const rows = await getDb()
+    .select()
+    .from(contributions)
     .where(eq(contributions.campaignId, campaignId))
-    // Newest contribution first; for a contribution with several
-    // transaction rows, its latest transaction sorts first and the
-    // dedupe below keeps that row's fee.
-    .orderBy(
-      desc(contributions.createdAt),
-      desc(paymentTransactions.createdAt),
-    );
+    .orderBy(desc(contributions.createdAt))
+    .limit(pagination.limit)
+    .offset(pagination.offset);
+  if (rows.length === 0) return { contributions: [], total };
 
-  const seen = new Set<string>();
-  const deduped = rows.filter((row) => {
-    if (seen.has(row.id)) return false;
-    seen.add(row.id);
-    return true;
-  });
+  // Latest payment transaction fee per contribution on this page.
+  const txRows = await getDb()
+    .select({
+      contributionId: paymentTransactions.contributionId,
+      feePesewas: paymentTransactions.providerFeePesewas,
+    })
+    .from(paymentTransactions)
+    .where(
+      inArray(
+        paymentTransactions.contributionId,
+        rows.map((row) => row.id),
+      ),
+    )
+    .orderBy(desc(paymentTransactions.createdAt));
+  const feeByContribution = new Map<string, number | null>();
+  for (const tx of txRows) {
+    if (!feeByContribution.has(tx.contributionId)) {
+      feeByContribution.set(
+        tx.contributionId,
+        tx.feePesewas === null ? null : Number(tx.feePesewas),
+      );
+    }
+  }
 
-  return deduped.map((row) => {
-    const amountPesewas = Number(row.amountPesewas);
-    const chargedPesewas = Number(row.chargedPesewas);
-    const feePesewas =
-      row.feePesewas === null ? null : Number(row.feePesewas);
-    return {
-    id: row.id,
-    reference: row.reference,
-    name: row.contributorName,
-    phone: row.contributorPhone,
-    email: row.contributorEmail,
-    anonymous: row.isAnonymous,
-    message: row.message,
-    amountPesewas,
-    chargedPesewas,
-    feePesewas,
-    feeDrift:
-      row.status === 'success' &&
-      feePesewas !== null &&
-      Math.abs(chargedPesewas - feePesewas - amountPesewas) > 1,
-    status: row.status,
-    createdAt: row.createdAt.toISOString(),
-    paidAt: row.paidAt ? row.paidAt.toISOString() : null,
-    };
-  });
+  return {
+    total,
+    contributions: rows.map((row) => {
+      const amountPesewas = Number(row.amountPesewas);
+      const chargedPesewas = Number(row.chargedPesewas);
+      const feePesewas = feeByContribution.get(row.id) ?? null;
+      return {
+        id: row.id,
+        reference: row.reference,
+        name: row.contributorName,
+        phone: maskPhone(row.contributorPhone),
+        email: maskEmail(row.contributorEmail),
+        anonymous: row.isAnonymous,
+        message: row.message,
+        amountPesewas,
+        chargedPesewas,
+        feePesewas,
+        feeDrift:
+          row.status === 'success' &&
+          feePesewas !== null &&
+          Math.abs(chargedPesewas - feePesewas - amountPesewas) > 1,
+        status: row.status,
+        createdAt: row.createdAt.toISOString(),
+        paidAt: row.paidAt ? row.paidAt.toISOString() : null,
+      };
+    }),
+  };
 }

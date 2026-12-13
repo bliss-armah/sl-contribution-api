@@ -22,6 +22,20 @@
       "when": 1797163093034,
       "tag": "0002_phase2_payments",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797165186891,
+      "tag": "0003_phase3_admin_tools",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797166184210,
+      "tag": "0004_refund_provider_reference",
+      "breakpoints": true
     }
   ]
 }
