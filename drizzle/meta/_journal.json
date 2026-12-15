@@ -43,6 +43,13 @@
       "when": 1797167114657,
       "tag": "0005_phase4_user_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797341969245,
+      "tag": "0006_supabase_rls_hardening",
+      "breakpoints": true
     }
   ]
 }
