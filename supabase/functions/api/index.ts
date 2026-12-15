@@ -1852,7 +1852,10 @@ async function handleRead(
     return { service: "sl-contribution-api", version: "0.1.0", status: "ok" };
   }
   if (path === "/settings") {
-    return { contributionsEnabled: await getContributionsEnabled() };
+    return {
+      contributionsEnabled: await getContributionsEnabled(),
+      paymentsConfigured: Boolean(PAYSTACK_SECRET_KEY),
+    };
   }
   if (path === "/campaigns") {
     const rows = await campaignQuery()
