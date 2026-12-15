@@ -1,6 +1,7 @@
 import { desc, eq, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { getDb } from '../db/index.js';
 import {
   admins,
@@ -32,7 +33,10 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
   // Public: the UI needs to know whether to show the contribute form.
   // Only this one boolean is exposed, nothing else about settings.
   app.get('/settings', async () => {
-    return { contributionsEnabled: await getContributionsEnabled() };
+    return {
+      contributionsEnabled: await getContributionsEnabled(),
+      paymentsConfigured: Boolean(env.PAYSTACK_SECRET_KEY),
+    };
   });
 
   app.get(
