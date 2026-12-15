@@ -50,6 +50,13 @@
       "when": 1797341969245,
       "tag": "0006_supabase_rls_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797344161577,
+      "tag": "0007_rate_limit_windows",
+      "breakpoints": true
     }
   ]
 }

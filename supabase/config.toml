@@ -1,0 +1,9 @@
+project_id = "iyoigzaozvtdvdrqdicb"
+
+# Star Legends API as a single Edge Function (Option A, chosen
+# 2026-12-15). verify_jwt is OFF because the function does its own
+# HS256 role-claim auth, same contract as the Fastify API it ports:
+# admin tokens (role "admin") and user tokens (role "user") are
+# verified in code against JWT_SECRET, never by Supabase Auth.
+[functions.api]
+verify_jwt = false

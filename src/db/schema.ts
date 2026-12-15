@@ -475,6 +475,25 @@ export const auditLog = pgTable(
   ],
 );
 
+/**
+ * DB-backed fixed-window rate limits (Edge port Phase A2 review).
+ * Edge isolates recycle per request, so in-memory limiters reset
+ * constantly; the window state lives here and is incremented
+ * atomically. Keys are namespaced strings (route+IP, account
+ * failure keys); no PII beyond the email/IP already in the key.
+ */
+export const rateLimitWindows = pgTable(
+  'rate_limit_windows',
+  {
+    key: text('key').primaryKey(),
+    count: integer('count').notNull().default(0),
+    windowStart: timestamp('window_start', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [index('rate_limit_windows_start_idx').on(table.windowStart)],
+);
+
 export type Admin = typeof admins.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Campaign = typeof campaigns.$inferSelect;
