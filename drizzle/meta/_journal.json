@@ -71,6 +71,13 @@
       "when": 1797350390932,
       "tag": "0009_cron_sweepers",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797374779492,
+      "tag": "0010_campaign_image_storage_bucket",
+      "breakpoints": true
     }
   ]
 }

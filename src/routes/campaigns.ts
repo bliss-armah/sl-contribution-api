@@ -13,7 +13,16 @@ import {
 } from '../lib/campaigns.js';
 import { parsePagination } from '../lib/pagination.js';
 import { recentContributors } from '../lib/contributions.js';
-import { notFound } from '../lib/errors.js';
+import { ApiError, badRequest, notFound } from '../lib/errors.js';
+import {
+  AVATAR_MAX_BYTES,
+  deleteAvatarFile,
+  readAvatar,
+  sniffAvatarKind,
+  storeAvatar,
+  stripAvatarMetadata,
+} from '../lib/avatars.js';
+import { rateLimitKey } from '../lib/client-ip.js';
 
 const campaignStatusInput = z.enum(['draft', 'active', 'paused', 'closed']);
 
@@ -34,7 +43,18 @@ const campaignFields = z.object({
     .max(Number.MAX_SAFE_INTEGER),
   deadline: deadlineInput,
   status: campaignStatusInput.optional(),
-  photoUrl: z.url().nullable().optional(),
+  photoUrl: z
+    .union([
+      z.url().refine(
+        (value) =>
+          value.startsWith('https://') &&
+          !new URL(value).pathname.startsWith('/uploads/'),
+        { message: 'photoUrl must be an https URL or an uploaded image' },
+      ),
+      z.string().regex(/^\/uploads\/campaigns\/[0-9a-f]{32}\.(jpg|png|webp)$/),
+    ])
+    .nullable()
+    .optional(),
   category: z.string().trim().min(1).max(80).nullable().optional(),
 });
 
@@ -51,6 +71,7 @@ const patchCampaignBody = campaignFields.partial().refine(
 
 const idParams = z.object({ id: z.uuid() });
 const slugParams = z.object({ slug: z.string().min(1).max(200) });
+const fileParams = z.object({ file: z.string().min(1).max(100) });
 
 export async function campaignRoutes(app: FastifyInstance): Promise<void> {
   // ---- Public -------------------------------------------------------
@@ -175,4 +196,101 @@ export async function campaignRoutes(app: FastifyInstance): Promise<void> {
       return { campaign: await getCampaignById(updated.id) };
     },
   );
+
+  // Campaign image upload (admin): same magic-byte + metadata-strip
+  // pipeline as avatars, stored under uploads/campaigns.
+  app.post(
+    '/admin/campaigns/image',
+    {
+      preHandler: [app.authenticate],
+      config: {
+        rateLimit: { max: 30, timeWindow: '1 hour', keyGenerator: rateLimitKey },
+      },
+    },
+    async (request, reply) => {
+      if (!request.isMultipart()) {
+        throw badRequest('Campaign image upload must be multipart/form-data');
+      }
+      const file = await request.file();
+      if (!file) throw badRequest('No campaign image file was uploaded');
+      const buffer = await file.toBuffer();
+      if (file.file.truncated || buffer.length > AVATAR_MAX_BYTES) {
+        throw new ApiError(
+          413,
+          'FILE_TOO_LARGE',
+          'Campaign image must be at most 2 MB',
+        );
+      }
+      const kind = sniffAvatarKind(buffer);
+      const cleaned = kind ? stripAvatarMetadata(buffer, kind) : null;
+      if (!kind || !cleaned) {
+        throw new ApiError(
+          415,
+          'UNSUPPORTED_MEDIA_TYPE',
+          'Campaign image must be a JPEG, PNG or WebP image',
+        );
+      }
+      const photoUrl = await storeAvatar(cleaned, kind, 'campaigns');
+      await writeAudit(request, {
+        adminId: request.user.sub,
+        action: 'campaign.image_upload',
+        entityType: 'campaign_image',
+        metadata: { photoUrl },
+      });
+      return reply.status(201).send({ photoUrl });
+    },
+  );
+
+  app.delete(
+    '/admin/campaigns/image/:file',
+    { preHandler: [app.authenticate] },
+    async (request) => {
+      const { file } = fileParams.parse(request.params);
+      if (!/^[0-9a-f]{32}\.(jpg|png|webp)$/.test(file)) {
+        throw notFound('Campaign image not found');
+      }
+      const photoUrl = `/uploads/campaigns/${file}`;
+      const [referenced] = await getDb()
+        .select({ id: campaigns.id })
+        .from(campaigns)
+        .where(eq(campaigns.photoUrl, photoUrl))
+        .limit(1);
+      if (referenced) {
+        throw new ApiError(
+          409,
+          'CONFLICT',
+          'Image is in use by a contribution and cannot be deleted',
+        );
+      }
+      await deleteAvatarFile(photoUrl, 'campaigns');
+      if (await readAvatar(file, 'campaigns')) {
+        throw new ApiError(
+          502,
+          'STORAGE_ERROR',
+          'Image could not be deleted. Please try again.',
+        );
+      }
+      await writeAudit(request, {
+        adminId: request.user.sub,
+        action: 'campaign.image_delete',
+        entityType: 'campaign_image',
+        metadata: { photoUrl },
+      });
+      return { deleted: true };
+    },
+  );
+
+  app.get('/uploads/campaigns/:file', async (request, reply) => {
+    const { file } = fileParams.parse(request.params);
+    const image = await readAvatar(file, 'campaigns');
+    if (!image) throw notFound('Campaign image not found');
+    return reply
+      .header('Content-Type', image.contentType)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Disposition', 'inline')
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      .header('Cache-Control', 'public, max-age=86400')
+      .header('CDN-Cache-Control', 'no-store')
+      .send(image.buffer);
+  });
 }

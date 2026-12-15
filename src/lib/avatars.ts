@@ -154,21 +154,26 @@ function stripWebp(buffer: Buffer): Buffer | null {
   return Buffer.concat([header, body]);
 }
 
-export function avatarsDir(): string {
-  return path.resolve(env.UPLOADS_DIR, 'avatars');
+export type UploadKind = 'avatars' | 'campaigns';
+
+export function avatarsDir(kind: UploadKind = 'avatars'): string {
+  return path.resolve(env.UPLOADS_DIR, kind);
 }
 
 /** Store the buffer under a fresh random name; returns the public path. */
 export async function storeAvatar(
   buffer: Buffer,
   kind: AvatarKind,
+  uploadKind: UploadKind = 'avatars',
 ): Promise<string> {
   const filename = `${randomBytes(16).toString('hex')}.${KIND_INFO[kind].ext}`;
-  await mkdir(avatarsDir(), { recursive: true });
+  await mkdir(avatarsDir(uploadKind), { recursive: true });
   // 'wx': never overwrite an existing file, however unlikely a
   // 128-bit random collision is.
-  await writeFile(path.join(avatarsDir(), filename), buffer, { flag: 'wx' });
-  return `/uploads/avatars/${filename}`;
+  await writeFile(path.join(avatarsDir(uploadKind), filename), buffer, {
+    flag: 'wx',
+  });
+  return `/uploads/${uploadKind}/${filename}`;
 }
 
 /**
@@ -179,11 +184,12 @@ export async function storeAvatar(
  */
 export async function deleteAvatarFile(
   avatarUrl: string | null,
+  uploadKind: UploadKind = 'avatars',
 ): Promise<void> {
-  const filename = avatarFilenameFromUrl(avatarUrl);
+  const filename = avatarFilenameFromUrl(avatarUrl, uploadKind);
   if (!filename) return;
   try {
-    await unlink(path.join(avatarsDir(), filename));
+    await unlink(path.join(avatarsDir(uploadKind), filename));
   } catch {
     // Already gone / never written: nothing to clean up.
   }
@@ -193,9 +199,10 @@ const AVATAR_FILENAME_RE = /^[0-9a-f]{32}\.(jpg|png|webp)$/;
 
 export function avatarFilenameFromUrl(
   avatarUrl: string | null,
+  uploadKind: UploadKind = 'avatars',
 ): string | null {
   if (!avatarUrl) return null;
-  const prefix = '/uploads/avatars/';
+  const prefix = `/uploads/${uploadKind}/`;
   if (!avatarUrl.startsWith(prefix)) return null;
   const filename = avatarUrl.slice(prefix.length);
   return AVATAR_FILENAME_RE.test(filename) ? filename : null;
@@ -207,7 +214,10 @@ export function avatarFilenameFromUrl(
  * so no path traversal or arbitrary-file read is possible through
  * this route. Returns null for invalid names and missing files alike.
  */
-export async function readAvatar(filename: string): Promise<{
+export async function readAvatar(
+  filename: string,
+  uploadKind: UploadKind = 'avatars',
+): Promise<{
   buffer: Buffer;
   contentType: string;
 } | null> {
@@ -218,7 +228,7 @@ export async function readAvatar(filename: string): Promise<{
   );
   if (!kind) return null;
   try {
-    const buffer = await readFile(path.join(avatarsDir(), filename));
+    const buffer = await readFile(path.join(avatarsDir(uploadKind), filename));
     return { buffer, contentType: KIND_INFO[kind].contentType };
   } catch {
     return null;

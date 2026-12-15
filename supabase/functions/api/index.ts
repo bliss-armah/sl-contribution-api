@@ -4905,6 +4905,7 @@ if (!SUPABASE_SERVICE_ROLE_KEY) {
   configProblems.push("SUPABASE_SERVICE_ROLE_KEY: required");
 }
 const AVATAR_BUCKET = "avatars";
+const CAMPAIGN_BUCKET = "campaigns";
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 const AVATAR_FILENAME_RE = /^[0-9a-f]{32}\.(jpg|png|webp)$/;
 
@@ -5510,12 +5511,13 @@ async function storageUpload(
   filename: string,
   bytes: Uint8Array,
   contentType: string,
+  bucket: string = AVATAR_BUCKET,
 ): Promise<void> {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    throw new Error("avatar storage is not configured");
+    throw new Error("image storage is not configured");
   }
   const res = await fetch(
-    `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${filename}`,
+    `${SUPABASE_URL}/storage/v1/object/${bucket}/${filename}`,
     {
       method: "POST",
       headers: storageHeaders({
@@ -5528,15 +5530,18 @@ async function storageUpload(
   );
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(`avatar storage upload failed (${res.status})`);
+    throw new Error(`image storage upload failed (${res.status})`);
   }
   await res.body?.cancel().catch(() => {});
 }
-async function storageDelete(filename: string): Promise<boolean> {
+async function storageDelete(
+  filename: string,
+  bucket: string = AVATAR_BUCKET,
+): Promise<boolean> {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return false;
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${filename}`,
+      `${SUPABASE_URL}/storage/v1/object/${bucket}/${filename}`,
       {
         method: "DELETE",
         headers: storageHeaders(),
@@ -5545,8 +5550,8 @@ async function storageDelete(filename: string): Promise<boolean> {
     );
     if (!res.ok && res.status !== 404) {
       logError(
-        new Error(`avatar storage delete failed (${res.status})`),
-        "avatar delete",
+        new Error(`image storage delete failed (${res.status})`),
+        "image delete",
       );
     }
     await res.body?.cancel().catch(() => {});
@@ -5561,23 +5566,21 @@ async function deleteAvatarObject(avatarUrl: string | null): Promise<void> {
   if (filename) await storageDelete(filename);
 }
 
-async function uploadAvatar(req: Request, clientIp: string) {
-  const ipCount = await countAttempt(`avatar-ip:${clientIp}`, 3600);
-  if (ipCount > 20) throw rateLimited(3600);
-  const authUser = await authenticateUser(req);
+// Shared multipart image intake: streaming cap before parse, magic
+// bytes decide type, metadata stripped. Returns cleaned bytes+kind.
+async function readImageUpload(
+  req: Request,
+  label: string,
+): Promise<{ cleaned: Uint8Array; kind: AvatarKind }> {
   const mediaType = (req.headers.get("content-type") ?? "")
     .split(";")[0].trim().toLowerCase();
   if (mediaType !== "multipart/form-data") {
-    throw badRequest("Avatar upload must be multipart/form-data");
+    throw badRequest(`${label} upload must be multipart/form-data`);
   }
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (declared > AVATAR_MAX_BYTES + 64 * 1024) {
-    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+    throw new ApiError(413, "FILE_TOO_LARGE", `${label} must be at most 2 MB`);
   }
-  // Stream with a hard cap BEFORE parsing (A5 review M1): declared
-  // length can lie or be absent (chunked), and formData() buffers
-  // every part. Fastify enforces fileSize while streaming; mirror
-  // it so one huge body cannot OOM the 256MB isolate.
   const cap = AVATAR_MAX_BYTES + 64 * 1024;
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -5592,7 +5595,7 @@ async function uploadAvatar(req: Request, clientIp: string) {
         throw new ApiError(
           413,
           "FILE_TOO_LARGE",
-          "Avatar must be at most 2 MB",
+          `${label} must be at most 2 MB`,
         );
       }
       chunks.push(value);
@@ -5606,9 +5609,8 @@ async function uploadAvatar(req: Request, clientIp: string) {
       body: concatBytes(chunks) as BodyInit,
     }).formData();
   } catch {
-    throw badRequest("Avatar upload must be multipart/form-data");
+    throw badRequest(`${label} upload must be multipart/form-data`);
   }
-  // Fastify multipart limits: files 1, fields 5 (src/index.ts).
   let file: File | null = null;
   let fileCount = 0;
   let fieldCount = 0;
@@ -5623,13 +5625,13 @@ async function uploadAvatar(req: Request, clientIp: string) {
   if (fileCount > 1 || fieldCount > 5) {
     throw new ApiError(413, "FILE_TOO_LARGE", "Uploaded file is too large");
   }
-  if (!file) throw badRequest("No avatar file was uploaded");
+  if (!file) throw badRequest(`No ${label.toLowerCase()} file was uploaded`);
   if (file.size > AVATAR_MAX_BYTES) {
-    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+    throw new ApiError(413, "FILE_TOO_LARGE", `${label} must be at most 2 MB`);
   }
   const buffer = new Uint8Array(await file.arrayBuffer());
   if (buffer.byteLength > AVATAR_MAX_BYTES) {
-    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+    throw new ApiError(413, "FILE_TOO_LARGE", `${label} must be at most 2 MB`);
   }
   const kind = sniffAvatarKind(buffer);
   const cleaned = kind ? stripAvatarMetadata(buffer, kind) : null;
@@ -5637,9 +5639,17 @@ async function uploadAvatar(req: Request, clientIp: string) {
     throw new ApiError(
       415,
       "UNSUPPORTED_MEDIA_TYPE",
-      "Avatar must be a JPEG, PNG or WebP image",
+      `${label} must be a JPEG, PNG or WebP image`,
     );
   }
+  return { cleaned, kind };
+}
+
+async function uploadAvatar(req: Request, clientIp: string) {
+  const ipCount = await countAttempt(`avatar-ip:${clientIp}`, 3600);
+  if (ipCount > 20) throw rateLimited(3600);
+  const authUser = await authenticateUser(req);
+  const { cleaned, kind } = await readImageUpload(req, "Avatar");
   const filename = `${randomHex(16)}.${AVATAR_KIND_INFO[kind].ext}`;
   const avatarUrl = `/uploads/avatars/${filename}`;
   const previous = authUser.avatarUrl;
@@ -5690,23 +5700,90 @@ async function deleteAvatar(req: Request, clientIp: string) {
   return { status: 200, payload: { user: toPrivateUser(updated) } };
 }
 
-async function serveAvatar(
+async function uploadCampaignImage(req: Request, clientIp: string) {
+  const admin = await authenticateAdmin(req);
+  const ipCount = await countAttempt(
+    `campaign-image:${admin.id}:${clientIp}`,
+    3600,
+  );
+  if (ipCount > 30) throw rateLimited(3600);
+  const { cleaned, kind } = await readImageUpload(req, "Campaign image");
+  const filename = `${randomHex(16)}.${AVATAR_KIND_INFO[kind].ext}`;
+  await storageUpload(
+    filename,
+    cleaned,
+    AVATAR_KIND_INFO[kind].contentType,
+    CAMPAIGN_BUCKET,
+  );
+  const photoUrl = `/uploads/campaigns/${filename}`;
+  await writeAudit({
+    adminId: admin.id,
+    action: "campaign.image_upload",
+    entityType: "campaign_image",
+    metadata: { photoUrl },
+    ipAddress: clientIp,
+  });
+  return { status: 201, payload: { photoUrl } };
+}
+
+async function deleteCampaignImage(
   req: Request,
   filename: string,
+  clientIp: string,
+) {
+  const admin = await authenticateAdmin(req);
+  if (!AVATAR_FILENAME_RE.test(filename)) {
+    throw notFound("Campaign image not found");
+  }
+  const photoUrl = `/uploads/campaigns/${filename}`;
+  const [referenced] = await getDb()
+    .select({ id: campaigns.id })
+    .from(campaigns)
+    .where(eq(campaigns.photoUrl, photoUrl))
+    .limit(1);
+  if (referenced) {
+    throw new ApiError(
+      409,
+      "CONFLICT",
+      "Image is in use by a contribution and cannot be deleted",
+    );
+  }
+  if (!(await storageDelete(filename, CAMPAIGN_BUCKET))) {
+    throw new ApiError(
+      502,
+      "STORAGE_ERROR",
+      "Image could not be deleted. Please try again.",
+    );
+  }
+  await writeAudit({
+    adminId: admin.id,
+    action: "campaign.image_delete",
+    entityType: "campaign_image",
+    metadata: { photoUrl },
+    ipAddress: clientIp,
+  });
+  return { status: 200, payload: { deleted: true } };
+}
+
+async function serveStoredImage(
+  req: Request,
+  filename: string,
+  bucket: string,
+  label: string,
 ): Promise<Response> {
   const { file } = z.object({ file: z.string().min(1).max(100) })
     .parse({ file: filename });
-  if (!AVATAR_FILENAME_RE.test(file)) throw notFound("Avatar not found");
+  if (!AVATAR_FILENAME_RE.test(file)) throw notFound(`${label} not found`);
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    throw notFound("Avatar not found");
+    throw notFound(`${label} not found`);
   }
   const res = await fetch(
-    `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${file}`,
+    `${SUPABASE_URL}/storage/v1/object/${bucket}/${file}`,
     { headers: storageHeaders(), signal: AbortSignal.timeout(10_000) },
   );
   if (!res.ok || !res.body) {
     await res.body?.cancel().catch(() => {});
-    throw notFound("Avatar not found");
+    throw notFound(`${label} not found`);
   }
   const ext = file.slice(file.lastIndexOf(".") + 1);
   const kind = (Object.keys(AVATAR_KIND_INFO) as AvatarKind[]).find(
@@ -5748,7 +5825,21 @@ const campaignFields = z.object({
     .max(Number.MAX_SAFE_INTEGER),
   deadline: deadlineInput,
   status: campaignStatusInput.optional(),
-  photoUrl: z.url().nullable().optional(),
+  photoUrl: z
+    .union([
+      // External covers must be https and must not point at our own
+      // uploads path: uploaded images are stored relative so the
+      // delete-in-use check can match them exactly.
+      z.url().refine(
+        (value) =>
+          value.startsWith("https://") &&
+          !new URL(value).pathname.startsWith("/uploads/"),
+        { message: "photoUrl must be an https URL or an uploaded image" },
+      ),
+      z.string().regex(/^\/uploads\/campaigns\/[0-9a-f]{32}\.(jpg|png|webp)$/),
+    ])
+    .nullable()
+    .optional(),
   category: z.string().trim().min(1).max(80).nullable().optional(),
 });
 const createCampaignBody = campaignFields.extend({
@@ -6393,15 +6484,32 @@ async function runMaintenance(deadline: number) {
   let avatarObjectsChecked = 0;
   let avatarOrphansDeleted = 0;
   let avatarTruncated = false;
+  let campaignObjectsChecked = 0;
+  let campaignOrphansDeleted = 0;
+  for (const bucketKind of ["avatars", "campaigns"] as const) {
   if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    const bucket = bucketKind === "avatars" ? AVATAR_BUCKET : CAMPAIGN_BUCKET;
     const referenced = new Set<string>();
-    const rows = await getDb()
-      .select({ avatarUrl: users.avatarUrl })
-      .from(users)
-      .where(isNotNull(users.avatarUrl));
-    for (const row of rows) {
-      const filename = avatarFilenameFromUrl(row.avatarUrl);
-      if (filename) referenced.add(filename);
+    if (bucketKind === "avatars") {
+      const rows = await getDb()
+        .select({ avatarUrl: users.avatarUrl })
+        .from(users)
+        .where(isNotNull(users.avatarUrl));
+      for (const row of rows) {
+        const filename = avatarFilenameFromUrl(row.avatarUrl);
+        if (filename) referenced.add(filename);
+      }
+    } else {
+      const rows = await getDb()
+        .select({ photoUrl: campaigns.photoUrl })
+        .from(campaigns)
+        .where(isNotNull(campaigns.photoUrl));
+      for (const row of rows) {
+        const match = row.photoUrl?.match(
+          /\/uploads\/campaigns\/([0-9a-f]{32}\.(?:jpg|png|webp))$/,
+        );
+        if (match) referenced.add(match[1]);
+      }
     }
     const cutoff = Date.now() - 60 * 60_000;
     // Collect first, delete after (A6 M2): deleting while paging by
@@ -6417,7 +6525,7 @@ async function runMaintenance(deadline: number) {
         break;
       }
       const res = await fetch(
-        `${SUPABASE_URL}/storage/v1/object/list/${AVATAR_BUCKET}`,
+        `${SUPABASE_URL}/storage/v1/object/list/${bucket}`,
         {
           method: "POST",
           headers: storageHeaders({ "Content-Type": "application/json" }),
@@ -6432,7 +6540,7 @@ async function runMaintenance(deadline: number) {
       );
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
-        throw new Error(`avatar storage list failed (${res.status})`);
+        throw new Error(`${bucketKind} storage list failed (${res.status})`);
       }
       const objects = await res.json() as Array<{
         name?: unknown;
@@ -6442,7 +6550,8 @@ async function runMaintenance(deadline: number) {
       for (const object of objects) {
         if (typeof object.name !== "string") continue;
         if (!AVATAR_FILENAME_RE.test(object.name)) continue;
-        avatarObjectsChecked += 1;
+        if (bucketKind === "avatars") avatarObjectsChecked += 1;
+        else campaignObjectsChecked += 1;
         if (referenced.has(object.name)) continue;
         const createdAt = typeof object.created_at === "string"
           ? Date.parse(object.created_at)
@@ -6460,20 +6569,32 @@ async function runMaintenance(deadline: number) {
       }
       // Re-check reference at delete time: a user may have claimed
       // this filename (replace race) since the listing.
-      const [stillReferenced] = await getDb()
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.avatarUrl, `/uploads/avatars/${filename}`))
-        .limit(1);
+      const [stillReferenced] = bucketKind === "avatars"
+        ? await getDb()
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.avatarUrl, `/uploads/avatars/${filename}`))
+          .limit(1)
+        : await getDb()
+          .select({ id: campaigns.id })
+          .from(campaigns)
+          .where(eq(campaigns.photoUrl, `/uploads/campaigns/${filename}`))
+          .limit(1);
       if (stillReferenced) continue;
-      if (await storageDelete(filename)) avatarOrphansDeleted += 1;
+      if (await storageDelete(filename, bucket)) {
+        if (bucketKind === "avatars") avatarOrphansDeleted += 1;
+        else campaignOrphansDeleted += 1;
+      }
     }
+  }
   }
   return {
     rateWindowsPruned,
     avatarObjectsChecked,
     avatarOrphansDeleted,
     avatarTruncated,
+    campaignObjectsChecked,
+    campaignOrphansDeleted,
   };
 }
 
@@ -6773,6 +6894,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
           result = await uploadAvatar(req, clientIp);
         } else if (path === "/users/me/claim") {
           result = await claimContribution(req, clientIp);
+        } else if (path === "/admin/campaigns/image") {
+          result = await uploadCampaignImage(req, clientIp);
         } else if (path === "/admin/campaigns") {
           result = await createCampaign(req, clientIp);
         } else if (
@@ -6825,6 +6948,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
           result = await patchCampaign(req, seg[2], clientIp);
         } else if (req.method === "DELETE" && path === "/users/me/avatar") {
           result = await deleteAvatar(req, clientIp);
+        } else if (
+          req.method === "DELETE" && seg.length === 4 &&
+          seg[0] === "admin" && seg[1] === "campaigns" && seg[2] === "image"
+        ) {
+          result = await deleteCampaignImage(req, seg[3], clientIp);
         }
         if (result) {
           return json(req, result.status, result.payload, {
@@ -6850,15 +6978,24 @@ Deno.serve(async (req: Request): Promise<Response> => {
           ),
         );
       }
-      const avatarMatch = path.match(/^\/uploads\/avatars\/([^/]+)$/);
-      if (avatarMatch) {
-        let file = avatarMatch[1];
+      const imageMatch = path.match(
+        /^\/uploads\/(avatars|campaigns)\/([^/]+)$/,
+      );
+      if (imageMatch) {
+        let file = imageMatch[2];
         try {
           file = decodeURIComponent(file);
         } catch {
           throw new ApiError(400, "BAD_REQUEST", "Malformed request");
         }
-        return await serveAvatar(req, file);
+        return imageMatch[1] === "avatars"
+          ? await serveStoredImage(req, file, AVATAR_BUCKET, "Avatar")
+          : await serveStoredImage(
+            req,
+            file,
+            CAMPAIGN_BUCKET,
+            "Campaign image",
+          );
       }
       const payload = await handleRead(req, path, new URL(req.url));
       if (payload !== undefined) {
