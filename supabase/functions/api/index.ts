@@ -19,8 +19,13 @@
  * A5: users/admin writes (register, profile, password, claim,
  * avatar to private Storage bucket served via /uploads/avatars,
  * admin campaign create/edit, settings kill switch, PII reveal
- * with fail-closed audit). Route parity complete; A6 is cron +
- * cutover.
+ * with fail-closed audit). Route parity complete.
+ * A6: pg_cron sweepers (lost-webhook + refund recovery ported from
+ * src/lib/sweep.ts, daily reconciliation, rate-window prune,
+ * avatar orphan sweep) behind POST /internal/cron/:job, gated by
+ * the SL_CRON_SECRET header (constant-time), single-flight via
+ * cron_leases (migration 0009), batched with deadlines so a run
+ * fits the Edge wall clock and the next tick continues the work.
  *
  * Invariants carried over unchanged:
  * - Direct Postgres via postgres-js + Drizzle (prepare:false,
@@ -54,7 +59,9 @@ import {
   desc,
   eq,
   inArray,
+  isNotNull,
   isNull,
+  lt,
   or,
   sql,
 } from "npm:drizzle-orm@0.45.4";
@@ -130,6 +137,19 @@ const CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR = rateLimitEnv(
   "CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR",
   5,
 );
+// A6 cron: dedicated secret for POST /internal/cron/:job, sent by
+// pg_cron (Vault 'sl_cron_secret') as x-sl-cron-secret. Required:
+// without it the internal endpoints would be unauthenticated money
+// triggers, so a missing/short value is a config problem (fail
+// closed) rather than a silently open or silently dead sweeper.
+const SL_CRON_SECRET = Deno.env.get("SL_CRON_SECRET")?.trim() || "";
+// lib/sweep.ts min age, src/config/env.ts default 10 minutes.
+const SWEEP_MIN_AGE_MINUTES = (() => {
+  const raw = Deno.env.get("SWEEP_MIN_AGE_MINUTES")?.trim();
+  if (!raw) return 10;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 && value <= 10_080 ? value : -1;
+})();
 // Receipt channels send only when fully configured (lib/receipts.ts);
 // absent = logged skipped, never fake-sent.
 const ARKESEL_API_KEY = Deno.env.get("ARKESEL_API_KEY")?.trim() || undefined;
@@ -190,6 +210,18 @@ if (EDGE_ENV === "production") {
 if (CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR < 0) {
   configProblems.push(
     "CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR: must be an integer 1..100000",
+  );
+}
+// Cron config problems fail ONLY /health + /internal/cron/* (A6
+// review M1): a missing/rotated cron secret must never take the
+// public API or payments down with it.
+const cronConfigProblems: string[] = [];
+if (SL_CRON_SECRET.length < 32) {
+  cronConfigProblems.push("SL_CRON_SECRET: required, at least 32 characters");
+}
+if (SWEEP_MIN_AGE_MINUTES < 0) {
+  cronConfigProblems.push(
+    "SWEEP_MIN_AGE_MINUTES: must be an integer 0..10080",
   );
 }
 if (CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR < 0) {
@@ -561,6 +593,39 @@ async function clearWindow(key: string): Promise<void> {
   `);
 }
 
+// -------------------------------------------------------- cron lease
+// Single-flight for internal jobs + reconciliation (migration
+// 0009): atomic claim of a lease row; overlapping pg_cron ticks,
+// manual invokes and admin reconciliation cannot run the same job
+// concurrently. A crashed holder's lease expires on its own. The
+// token makes release safe against a lease that already expired
+// and was re-claimed by someone else.
+
+async function acquireLease(
+  job: string,
+  leaseSeconds: number,
+): Promise<string | null> {
+  const token = crypto.randomUUID();
+  const rows = await getDb().execute(sql`
+    insert into cron_leases (job, token, locked_until, updated_at)
+    values (${job}, ${token}, now() + make_interval(secs => ${leaseSeconds}), now())
+    on conflict (job) do update set
+      token = excluded.token,
+      locked_until = excluded.locked_until,
+      updated_at = now()
+    where cron_leases.locked_until <= now()
+    returning token
+  `);
+  const row = (rows as unknown as Array<{ token: string }>)[0];
+  return row?.token === token ? token : null;
+}
+
+async function releaseLease(job: string, token: string): Promise<void> {
+  await getDb().execute(sql`
+    delete from cron_leases where job = ${job} and token = ${token}
+  `).catch(() => {});
+}
+
 // ---------------------------------------------------------- client IP
 // Mirrors lib/client-ip.ts: x-sl-client-ip is trusted only when
 // x-sl-ui-secret matches UI_PROXY_SECRET (timing-safe via SHA-256
@@ -602,11 +667,14 @@ async function sha256Hex(value: string): Promise<string> {
     .join("");
 }
 
-async function secretMatches(presented: string | null): Promise<boolean> {
-  if (!UI_PROXY_SECRET || !presented) return false;
+async function secretMatches(
+  presented: string | null,
+  expected: string | undefined = UI_PROXY_SECRET,
+): Promise<boolean> {
+  if (!expected || !presented) return false;
   const [a, b] = await Promise.all([
     sha256Hex(presented),
-    sha256Hex(UI_PROXY_SECRET),
+    sha256Hex(expected),
   ]);
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) {
@@ -619,19 +687,74 @@ async function secretMatches(presented: string | null): Promise<boolean> {
  * rate limiting/audit use this (A4 review M3): Fastify keys the
  * webhook limit on request.ip, so the UI secret cannot rotate
  * webhook buckets or forge webhook audit IPs. */
+/**
+ * Canonical IP spelling (A3 should-fix, client-IP normalization):
+ * IPv4 is already canonical-only in isIp; IPv6 variants of one
+ * address (expanded zeros, :: placement, leading zeros, case) must
+ * collapse to one rate-limit bucket / audit value. Returns null
+ * for anything isIp rejects.
+ */
+function normalizeIp(value: string): string | null {
+  const v = value.trim().toLowerCase();
+  // IPv4-mapped dotted form collapses to the IPv4 bucket.
+  const mapped = v.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mapped) return isIp(mapped[1]) ? mapped[1] : null;
+  if (!isIp(v)) return null;
+  if (!v.includes(":")) return v;
+  const halves = v.split("::");
+  const parse = (part: string) =>
+    part === "" ? [] : part.split(":").map((g) => parseInt(g, 16));
+  const left = parse(halves[0]);
+  const right = halves.length === 2 ? parse(halves[1]) : [];
+  const groups = halves.length === 2
+    ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
+    : left;
+  // ::ffff:xxxx:xxxx is the same host as the dotted IPv4.
+  if (
+    groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff
+  ) {
+    return `${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${
+      groups[7] & 255
+    }`;
+  }
+  // IPv4-mapped/compatible tail stays hex-canonical; one spelling.
+  let bestStart = -1;
+  let bestLen = 0;
+  for (let i = 0; i < 8;) {
+    if (groups[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && groups[j] === 0) j += 1;
+    if (j - i > bestLen) {
+      bestLen = j - i;
+      bestStart = i;
+    }
+    i = j;
+  }
+  const hex = groups.map((g) => g.toString(16));
+  if (bestLen < 2) return hex.join(":");
+  const head = hex.slice(0, bestStart).join(":");
+  const tail = hex.slice(bestStart + bestLen).join(":");
+  return `${head}::${tail}`;
+}
+
 function resolvePlatformIp(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim().toLowerCase();
-    if (first && isIp(first)) return first;
+    const first = forwarded.split(",")[0];
+    const normalized = first ? normalizeIp(first) : null;
+    if (normalized) return normalized;
   }
   return "unknown";
 }
 
 async function resolveClientIp(req: Request): Promise<string> {
   if (await secretMatches(req.headers.get("x-sl-ui-secret"))) {
-    const claimed = req.headers.get("x-sl-client-ip")?.trim().toLowerCase();
-    if (claimed && isIp(claimed)) return claimed;
+    const claimed = req.headers.get("x-sl-client-ip");
+    const normalized = claimed ? normalizeIp(claimed) : null;
+    if (normalized) return normalized;
   }
   return resolvePlatformIp(req);
 }
@@ -1351,7 +1474,7 @@ function isRetryablePaystackStatus(status: number): boolean {
 // transaction may not be visible to verify yet).
 async function paystackFetch(
   path: string,
-  init: { method?: string; body?: string } = {},
+  init: { method?: string; body?: string; timeoutMs?: number } = {},
 ): Promise<unknown> {
   if (!PAYSTACK_SECRET_KEY) {
     throw new PaystackError("PAYSTACK_SECRET_KEY is not configured");
@@ -1365,7 +1488,7 @@ async function paystackFetch(
         Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
         "Content-Type": "application/json",
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(init.timeoutMs ?? 10_000),
       redirect: "error",
     });
   } catch {
@@ -1426,9 +1549,14 @@ function parsePaystackRefund(data: Record<string, unknown>) {
   };
 }
 
-async function listPaystackTransactions(page: number, perPage: number) {
+async function listPaystackTransactions(
+  page: number,
+  perPage: number,
+  timeoutMs?: number,
+) {
   const body = (await paystackFetch(
     `/transaction?page=${page}&perPage=${perPage}`,
+    { timeoutMs },
   )) as { data?: unknown; meta?: Record<string, unknown> };
   const rows = Array.isArray(body.data) ? body.data : [];
   const transactions = [];
@@ -1458,9 +1586,14 @@ async function listPaystackTransactions(page: number, perPage: number) {
   };
 }
 
-async function listPaystackRefunds(page: number, perPage: number) {
+async function listPaystackRefunds(
+  page: number,
+  perPage: number,
+  timeoutMs?: number,
+) {
   const body = (await paystackFetch(
     `/refund?page=${page}&perPage=${perPage}`,
+    { timeoutMs },
   )) as { data?: unknown; meta?: Record<string, unknown> };
   const rows = Array.isArray(body.data) ? body.data : [];
   const refundRows = [];
@@ -1475,7 +1608,11 @@ async function listPaystackRefunds(page: number, perPage: number) {
   };
 }
 
-async function runReconciliation() {
+async function runReconciliation(
+  options: { deadlineMs?: number } = {},
+) {
+  const deadline = Date.now() + (options.deadlineMs ?? 100_000);
+  const remainingMs = () => deadline - Date.now();
   const generatedAt = new Date().toISOString();
   if (!PAYSTACK_SECRET_KEY) {
     return {
@@ -1564,7 +1701,27 @@ async function runReconciliation() {
   let pagesFetched = 0;
   let truncated = false;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const result = await listPaystackTransactions(page, PER_PAGE);
+    // Deadline (A3 should-fix): stop paging rather than blow the
+    // Edge wall clock; truncated=true keeps a partial comparison
+    // from ever reading as clean, same contract as the page cap.
+    if (remainingMs() < 2_000) {
+      truncated = true;
+      break;
+    }
+    let result;
+    try {
+      result = await listPaystackTransactions(
+        page,
+        PER_PAGE,
+        Math.min(10_000, remainingMs()),
+      );
+    } catch (error) {
+      if (remainingMs() < 2_000) {
+        truncated = true;
+        break;
+      }
+      throw error;
+    }
     pagesFetched = page;
     for (const tx of result.transactions) {
       if (tx.reference.startsWith("sl_")) {
@@ -1597,7 +1754,24 @@ async function runReconciliation() {
   const paystackRefunds: RemoteRefund[] = [];
   let refundPagesFetched = 0;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const result = await listPaystackRefunds(page, PER_PAGE);
+    if (remainingMs() < 2_000) {
+      truncated = true;
+      break;
+    }
+    let result;
+    try {
+      result = await listPaystackRefunds(
+        page,
+        PER_PAGE,
+        Math.min(10_000, remainingMs()),
+      );
+    } catch (error) {
+      if (remainingMs() < 2_000) {
+        truncated = true;
+        break;
+      }
+      throw error;
+    }
     refundPagesFetched = page;
     for (const remote of result.refunds) {
       if (isOurRefund(remote)) paystackRefunds.push(remote);
@@ -2195,7 +2369,22 @@ async function handleRead(
   }
   if (path === "/admin/reconciliation") {
     await authenticateAdmin(req);
-    return runReconciliation();
+    // Single-flight (A3 should-fix): reconciliation pages the whole
+    // Paystack account; concurrent admin clicks + the daily cron
+    // must not stack. Lease covers cron and admin alike.
+    const token = await acquireLease("reconcile", 180);
+    if (!token) {
+      throw new ApiError(
+        409,
+        "RECONCILIATION_RUNNING",
+        "Reconciliation is already running, please try again shortly",
+      );
+    }
+    try {
+      return await runReconciliation();
+    } finally {
+      await releaseLease("reconcile", token);
+    }
   }
   if (
     seg.length === 4 && seg[0] === "admin" && seg[1] === "contributions" &&
@@ -2692,22 +2881,37 @@ async function creditVerifiedContribution(input: {
       reason: mismatch ?? "invalid_fees",
       source: input.source,
     }));
-    await getDb().insert(auditLog).values({
-      adminId: null,
-      action: "payment.verify_mismatch",
-      entityType: "contribution",
-      entityId: contribution.id,
-      metadata: {
-        reference,
-        reason: mismatch ?? "invalid_fees",
-        source: input.source,
-        expectedChargedPesewas: chargedPesewas,
-        verifiedAmountPesewas: verified?.amountPesewas ?? null,
-        verifiedCurrency: verified?.currency ?? null,
-        verifiedStatus: verified?.status ?? null,
-      },
-      ipAddress: input.ipAddress ?? null,
-    });
+    // Sweeper runs every 5 minutes: one mismatch audit per
+    // contribution per day is signal, 288/day is spam (A6 M3).
+    let auditMismatch = true;
+    if (input.source === "sweeper") {
+      const recent = await getDb().execute(sql`
+        select 1 from audit_log
+        where action = 'payment.verify_mismatch'
+          and entity_id = ${contribution.id}
+          and created_at > now() - interval '1 day'
+        limit 1
+      `);
+      auditMismatch = (recent as unknown as Array<unknown>).length === 0;
+    }
+    if (auditMismatch) {
+      await getDb().insert(auditLog).values({
+        adminId: null,
+        action: "payment.verify_mismatch",
+        entityType: "contribution",
+        entityId: contribution.id,
+        metadata: {
+          reference,
+          reason: mismatch ?? "invalid_fees",
+          source: input.source,
+          expectedChargedPesewas: chargedPesewas,
+          verifiedAmountPesewas: verified?.amountPesewas ?? null,
+          verifiedCurrency: verified?.currency ?? null,
+          verifiedStatus: verified?.status ?? null,
+        },
+        ipAddress: input.ipAddress ?? null,
+      });
+    }
     if (input.webhookEventId) {
       await getDb()
         .update(webhookEvents)
@@ -5328,8 +5532,8 @@ async function storageUpload(
   }
   await res.body?.cancel().catch(() => {});
 }
-async function storageDelete(filename: string): Promise<void> {
-  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+async function storageDelete(filename: string): Promise<boolean> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return false;
   try {
     const res = await fetch(
       `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${filename}`,
@@ -5346,8 +5550,10 @@ async function storageDelete(filename: string): Promise<void> {
       );
     }
     await res.body?.cancel().catch(() => {});
+    return res.ok || res.status === 404;
   } catch {
     // Best-effort, same as deleteAvatarFile: DB row is source of truth.
+    return false;
   }
 }
 async function deleteAvatarObject(avatarUrl: string | null): Promise<void> {
@@ -5778,6 +5984,612 @@ async function readJsonBody(
   }
 }
 
+// ------------------------------------------------------------ A6 cron
+// src/lib/sweep.ts ported 1:1 in behavior, adapted to Edge limits:
+// batch capped and deadline-bounded (the next 5-minute tick
+// continues), single-flight lease, counts/references only in logs
+// and summaries, never PII or secrets. Credit/finalize go through
+// the SAME guarded functions as the webhook, so a sweeper racing a
+// late webhook credits/finalizes exactly once.
+
+const SWEEP_BATCH_LIMIT = 50;
+const SWEEP_DEADLINE_MS = 90_000;
+const STILL_PENDING_STATUSES = new Set([
+  "pending",
+  "ongoing",
+  "processing",
+  "queued",
+]);
+
+interface SweepSummary {
+  configured: boolean;
+  checked: number;
+  credited: number;
+  markedFailed: number;
+  markedAbandoned: number;
+  stillPending: number;
+  mismatches: number;
+  errors: number;
+  truncated: boolean;
+}
+
+async function sweepPendingContributions(
+  deadline: number,
+): Promise<SweepSummary> {
+  const summary: SweepSummary = {
+    configured: Boolean(PAYSTACK_SECRET_KEY),
+    checked: 0,
+    credited: 0,
+    markedFailed: 0,
+    markedAbandoned: 0,
+    stillPending: 0,
+    mismatches: 0,
+    errors: 0,
+    truncated: false,
+  };
+  if (!summary.configured) return summary;
+
+  const cutoff = new Date(Date.now() - SWEEP_MIN_AGE_MINUTES * 60_000);
+  const candidates = await getDb()
+    .select()
+    .from(contributions)
+    .where(
+      and(
+        inArray(contributions.status, ["initiated", "pending"]),
+        lt(contributions.createdAt, cutoff),
+      ),
+    )
+    // Oldest-updated first + stuck rows touched after each check
+    // (below) rotates the batch: >=50 stuck rows cannot starve
+    // newer recoverable ones forever (A6 M3).
+    .orderBy(asc(contributions.updatedAt))
+    .limit(SWEEP_BATCH_LIMIT + 1);
+
+  if (candidates.length > SWEEP_BATCH_LIMIT) summary.truncated = true;
+  for (const contribution of candidates.slice(0, SWEEP_BATCH_LIMIT)) {
+    if (Date.now() > deadline) {
+      summary.truncated = true;
+      break;
+    }
+    summary.checked += 1;
+    // Per-item isolation (A6 M3): one poison row must not abort
+    // the run or starve the refund sweep behind it.
+    await (async () => {
+      let verified;
+      try {
+        verified = await verifyTransaction(contribution.reference);
+      } catch (error) {
+        // Transient or not: leave the row for the next run (sweep.ts).
+        summary.errors += 1;
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "sweeper verify failed, leaving row for next run",
+          reference: contribution.reference,
+          err: error instanceof PaystackError ? error.message : "verify failed",
+        }));
+        return;
+      }
+
+      if (verified.status === "success") {
+        const outcome = await creditVerifiedContribution({
+          contribution,
+          verified,
+          source: "sweeper",
+        });
+        if (outcome.mismatch) summary.mismatches += 1;
+        else if (outcome.transitioned) summary.credited += 1;
+        else summary.stillPending += 1; // raced with webhook
+      } else if (verified.status === "failed") {
+        const moved = await markContributionTerminal({
+          contributionId: contribution.id,
+          status: "failed",
+        });
+        if (moved) summary.markedFailed += 1;
+      } else if (verified.status === "abandoned") {
+        const moved = await markContributionTerminal({
+          contributionId: contribution.id,
+          status: "abandoned",
+        });
+        if (moved) summary.markedAbandoned += 1;
+      } else if (STILL_PENDING_STATUSES.has(verified.status)) {
+        summary.stillPending += 1;
+      } else {
+        summary.mismatches += 1;
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "sweeper saw unexpected verify status, row untouched",
+          reference: contribution.reference,
+          verifyStatus: verified.status,
+        }));
+      }
+    })().catch((error) => {
+      summary.errors += 1;
+      logError(error, "sweeper contribution item failed");
+    });
+    // Rotate stuck rows to the back of the queue.
+    await getDb()
+      .update(contributions)
+      .set({ updatedAt: new Date() })
+      .where(
+        and(
+          eq(contributions.id, contribution.id),
+          inArray(contributions.status, ["initiated", "pending"]),
+        ),
+      )
+      .catch(() => {});
+  }
+  return summary;
+}
+
+interface RefundSweepSummary {
+  configured: boolean;
+  checked: number;
+  finalized: number;
+  markedFailed: number;
+  stillProcessing: number;
+  anomalies: number;
+  errors: number;
+  truncated: boolean;
+}
+
+async function sweepProcessingRefunds(
+  deadline: number,
+): Promise<RefundSweepSummary> {
+  const summary: RefundSweepSummary = {
+    configured: Boolean(PAYSTACK_SECRET_KEY),
+    checked: 0,
+    finalized: 0,
+    markedFailed: 0,
+    stillProcessing: 0,
+    anomalies: 0,
+    errors: 0,
+    truncated: false,
+  };
+  if (!summary.configured) return summary;
+
+  const cutoff = new Date(Date.now() - SWEEP_MIN_AGE_MINUTES * 60_000);
+  const candidates = await getDb()
+    .select()
+    .from(refunds)
+    .where(
+      and(
+        lt(refunds.updatedAt, cutoff),
+        or(
+          eq(refunds.status, "processing"),
+          and(
+            eq(refunds.status, "failed"),
+            isNotNull(refunds.providerRefundId),
+            or(
+              eq(refunds.providerStatus, "pending"),
+              eq(refunds.providerStatus, "processing"),
+              eq(refunds.providerStatus, "needs-attention"),
+            ),
+          ),
+        ),
+      ),
+    )
+    .orderBy(asc(refunds.updatedAt))
+    .limit(SWEEP_BATCH_LIMIT + 1);
+
+  if (candidates.length > SWEEP_BATCH_LIMIT) summary.truncated = true;
+  for (const refund of candidates.slice(0, SWEEP_BATCH_LIMIT)) {
+    if (Date.now() > deadline) {
+      summary.truncated = true;
+      break;
+    }
+    summary.checked += 1;
+    await (async () => {
+      const identifier = refund.providerReference ?? refund.providerRefundId;
+      if (!identifier) {
+        summary.anomalies += 1;
+        console.warn(JSON.stringify({
+          level: "warn",
+          context:
+            "refund sweeper: processing refund has no provider reference",
+          refundId: refund.id,
+        }));
+        return;
+      }
+
+      let remote;
+      try {
+        remote = await fetchRefund(identifier);
+      } catch (error) {
+        if (
+          error instanceof PaystackError &&
+          error.status === 404 &&
+          refund.status === "processing" &&
+          !refund.providerRefundId
+        ) {
+          const moved = await markRefundFailed({
+            refundId: refund.id,
+            failureReason: "provider_refund_not_found",
+            providerStatus: null,
+            actorAdminId: null,
+            source: "sweeper",
+          });
+          if (moved) summary.markedFailed += 1;
+          return;
+        }
+        summary.errors += 1;
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "refund sweeper fetch failed, leaving row for next run",
+          refundId: refund.id,
+          err: error instanceof PaystackError ? error.message : "fetch failed",
+        }));
+        return;
+      }
+
+      const remoteReference = remote.providerRefundReference ??
+        refund.providerReference;
+      const identityMatches = refundIdentityMatches(
+        refund,
+        remote.providerRefundId,
+        remoteReference,
+      );
+      const amountMatches =
+        remote.amountPesewas === Number(refund.amountPesewas);
+
+      if (
+        !identityMatches || (remote.status === "processed" && !amountMatches)
+      ) {
+        // Money may have moved in a shape we did not approve: flag
+        // once per provider-state change, never finalize, never fail
+        // into a retry that could double-refund (sweep.ts).
+        summary.anomalies += 1;
+        if (refund.providerStatus !== remote.status) {
+          const [flagged] = await getDb()
+            .update(refunds)
+            .set({
+              providerStatus: remote.status || null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(eq(refunds.id, refund.id), eq(refunds.status, refund.status)),
+            )
+            .returning({ id: refunds.id });
+          if (flagged) {
+            await getDb().insert(auditLog).values({
+              adminId: null,
+              action: "refund.sweeper_anomaly",
+              entityType: "refund",
+              entityId: refund.id,
+              metadata: {
+                reason: !identityMatches
+                  ? "identity_mismatch"
+                  : "amount_mismatch",
+                providerStatus: remote.status,
+                providerRefundId: remote.providerRefundId,
+                expectedAmountPesewas: Number(refund.amountPesewas),
+                providerAmountPesewas: remote.amountPesewas,
+              },
+            });
+          }
+        }
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "refund sweeper anomaly, leaving row untouched",
+          refundId: refund.id,
+          providerStatus: remote.status,
+        }));
+        return;
+      }
+
+      if (remote.status === "processed") {
+        if (refund.status === "failed") {
+          await getDb()
+            .update(refunds)
+            .set({
+              status: "processing",
+              failureReason: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(eq(refunds.id, refund.id), eq(refunds.status, "failed")),
+            );
+        }
+        const { finalized } = await finalizeRefundProcessed({
+          refundId: refund.id,
+          providerRefundId: remote.providerRefundId,
+          providerRefundReference: remoteReference,
+          amountPesewas: remote.amountPesewas,
+          actorAdminId: null,
+          source: "sweeper",
+        });
+        if (finalized) summary.finalized += 1;
+        else summary.anomalies += 1;
+      } else if (remote.status === "failed") {
+        if (refund.status === "processing") {
+          const moved = await markRefundFailed({
+            refundId: refund.id,
+            failureReason: "provider_refund_failed",
+            providerRefundId: remote.providerRefundId,
+            providerRefundReference: remote.providerRefundReference,
+            providerStatus: "failed",
+            actorAdminId: null,
+            source: "sweeper",
+          });
+          if (moved) summary.markedFailed += 1;
+        } else {
+          await getDb()
+            .update(refunds)
+            .set({ providerStatus: "failed", updatedAt: new Date() })
+            .where(
+              and(eq(refunds.id, refund.id), eq(refunds.status, "failed")),
+            );
+          summary.markedFailed += 1;
+        }
+      } else if (
+        remote.status === "pending" ||
+        remote.status === "processing" ||
+        remote.status === "needs-attention"
+      ) {
+        if (refund.status === "processing") {
+          await recordRefundProviderStatus({
+            refundId: refund.id,
+            providerRefundId: remote.providerRefundId,
+            providerRefundReference: remote.providerRefundReference,
+            providerStatus: remote.status,
+            source: "sweeper",
+          });
+        }
+        summary.stillProcessing += 1;
+      } else {
+        summary.anomalies += 1;
+        console.warn(JSON.stringify({
+          level: "warn",
+          context:
+            "refund sweeper saw unexpected provider status, row untouched",
+          refundId: refund.id,
+          providerStatus: remote.status,
+        }));
+      }
+    })().catch((error) => {
+      summary.errors += 1;
+      logError(error, "refund sweeper item failed");
+    });
+    await getDb()
+      .update(refunds)
+      .set({ updatedAt: new Date() })
+      .where(
+        and(
+          eq(refunds.id, refund.id),
+          inArray(refunds.status, ["processing", "failed"]),
+        ),
+      )
+      .catch(() => {});
+  }
+  return summary;
+}
+
+/**
+ * Daily housekeeping: prune expired rate-limit windows (the
+ * probabilistic in-request prune is only a backstop) and delete
+ * avatar objects no user row references anymore (concurrent
+ * replace orphan, A5 accepted should-fix). Orphans younger than
+ * an hour are kept: an upload writes the object before the DB row,
+ * so a fresh unreferenced object may be mid-flight.
+ */
+async function runMaintenance(deadline: number) {
+  // Batched prune (A6 S8): one unbounded DELETE can hit the 10s
+  // statement timeout on a backlog and starve avatar maintenance.
+  let rateWindowsPruned = 0;
+  for (;;) {
+    const pruned = await getDb().execute(sql`
+      delete from rate_limit_windows
+      where ctid in (
+        select ctid from rate_limit_windows
+        where window_start <= now() - interval '1 day'
+        limit 5000
+      )
+      returning 1 as one
+    `);
+    const count = (pruned as unknown as Array<unknown>).length;
+    rateWindowsPruned += count;
+    if (count < 5000 || Date.now() > deadline) break;
+  }
+
+  let avatarObjectsChecked = 0;
+  let avatarOrphansDeleted = 0;
+  let avatarTruncated = false;
+  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    const referenced = new Set<string>();
+    const rows = await getDb()
+      .select({ avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(isNotNull(users.avatarUrl));
+    for (const row of rows) {
+      const filename = avatarFilenameFromUrl(row.avatarUrl);
+      if (filename) referenced.add(filename);
+    }
+    const cutoff = Date.now() - 60 * 60_000;
+    // Collect first, delete after (A6 M2): deleting while paging by
+    // offset shifts later objects into already-passed offsets.
+    // Unknown/unparseable age means KEEP: the 1h grace is the only
+    // in-flight-upload protection, so fail closed.
+    const orphans: string[] = [];
+    const PAGE = 100;
+    const MAX_OBJECTS = 20_000;
+    for (let offset = 0; offset < MAX_OBJECTS; offset += PAGE) {
+      if (Date.now() > deadline) {
+        avatarTruncated = true;
+        break;
+      }
+      const res = await fetch(
+        `${SUPABASE_URL}/storage/v1/object/list/${AVATAR_BUCKET}`,
+        {
+          method: "POST",
+          headers: storageHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            prefix: "",
+            limit: PAGE,
+            offset,
+            sortBy: { column: "created_at", order: "asc" },
+          }),
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`avatar storage list failed (${res.status})`);
+      }
+      const objects = await res.json() as Array<{
+        name?: unknown;
+        created_at?: unknown;
+      }>;
+      if (!Array.isArray(objects) || objects.length === 0) break;
+      for (const object of objects) {
+        if (typeof object.name !== "string") continue;
+        if (!AVATAR_FILENAME_RE.test(object.name)) continue;
+        avatarObjectsChecked += 1;
+        if (referenced.has(object.name)) continue;
+        const createdAt = typeof object.created_at === "string"
+          ? Date.parse(object.created_at)
+          : NaN;
+        if (Number.isNaN(createdAt) || createdAt > cutoff) continue;
+        orphans.push(object.name);
+      }
+      if (objects.length < PAGE) break;
+      if (offset + PAGE >= MAX_OBJECTS) avatarTruncated = true;
+    }
+    for (const filename of orphans) {
+      if (Date.now() > deadline) {
+        avatarTruncated = true;
+        break;
+      }
+      // Re-check reference at delete time: a user may have claimed
+      // this filename (replace race) since the listing.
+      const [stillReferenced] = await getDb()
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.avatarUrl, `/uploads/avatars/${filename}`))
+        .limit(1);
+      if (stillReferenced) continue;
+      if (await storageDelete(filename)) avatarOrphansDeleted += 1;
+    }
+  }
+  return {
+    rateWindowsPruned,
+    avatarObjectsChecked,
+    avatarOrphansDeleted,
+    avatarTruncated,
+  };
+}
+
+const CRON_JOBS = ["sweep", "reconcile", "maintenance"] as const;
+type CronJob = typeof CRON_JOBS[number];
+
+/**
+ * POST /internal/cron/:job. Auth is the dedicated SL_CRON_SECRET
+ * header only (constant-time via digests); no JWT, no UI secret.
+ * Failures to authenticate are indistinguishable 401s and
+ * rate-limited per platform IP so the endpoint cannot be used as a
+ * secret-guessing oracle at volume. Body is ignored (pg_net sends
+ * {}); job parameters are fixed server-side, never caller-chosen.
+ */
+async function handleCron(
+  req: Request,
+  job: string,
+): Promise<{ status: number; payload: unknown }> {
+  if (cronConfigProblems.length > 0) {
+    console.error(JSON.stringify({
+      level: "error",
+      context: "invalid cron configuration",
+      problems: cronConfigProblems,
+    }));
+    throw new ApiError(
+      500,
+      "INTERNAL_ERROR",
+      "Something went wrong. Please try again.",
+    );
+  }
+  // Auth before job-name check: no oracle for valid job names.
+  const presented = req.headers.get("x-sl-cron-secret");
+  if (!(await secretMatches(presented, SL_CRON_SECRET))) {
+    const ip = resolvePlatformIp(req);
+    const key = `cron-auth-fail:${ip}`;
+    const existing = await attemptCount(key, 3600).catch(() => 0);
+    if (existing > 30) throw rateLimited(3600);
+    await countAttempt(key, 3600).catch(() => 0);
+    throw unauthorized("Invalid or expired token");
+  }
+  await clearWindow(`cron-auth-fail:${resolvePlatformIp(req)}`)
+    .catch(() => {});
+  if (!(CRON_JOBS as readonly string[]).includes(job)) {
+    throw new ApiError(404, "NOT_FOUND", "Not found");
+  }
+  const cronJob = job as CronJob;
+  const leaseSeconds = cronJob === "sweep" ? 240 : 600;
+  const token = await acquireLease(cronJob, leaseSeconds);
+  if (!token) {
+    return {
+      status: 200,
+      payload: { job: cronJob, skipped: true, reason: "already_running" },
+    };
+  }
+  const startedAt = Date.now();
+  try {
+    let payload: Record<string, unknown>;
+    if (cronJob === "sweep") {
+      // Separate slices: pending contributions cannot eat the
+      // refund sweep's whole budget (A6 M3).
+      const sweep = await sweepPendingContributions(
+        startedAt + SWEEP_DEADLINE_MS / 2,
+      );
+      const refundSweep = await sweepProcessingRefunds(
+        startedAt + SWEEP_DEADLINE_MS,
+      );
+      if (
+        !sweep.configured || !refundSweep.configured ||
+        sweep.errors > 0 || refundSweep.errors > 0 ||
+        sweep.mismatches > 0 || refundSweep.anomalies > 0
+      ) {
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "scheduled sweep needs attention",
+          sweep,
+          refundSweep,
+        }));
+      }
+      payload = { job: cronJob, sweep, refundSweep };
+    } else if (cronJob === "reconcile") {
+      const report = await runReconciliation({ deadlineMs: 100_000 });
+      // Summary only in the cron response/log: mismatch references
+      // stay in the admin route, not in pg_net response storage.
+      payload = {
+        job: cronJob,
+        configured: report.configured,
+        truncated: report.truncated,
+        mismatchCount: report.summary?.mismatchCount ?? null,
+      };
+      if ((report.summary?.mismatchCount ?? 0) > 0 || report.truncated) {
+        console.warn(JSON.stringify({
+          level: "warn",
+          context: "scheduled reconciliation needs attention",
+          truncated: report.truncated,
+          mismatchCount: report.summary?.mismatchCount ?? null,
+        }));
+      }
+    } else {
+      payload = {
+        job: cronJob,
+        ...(await runMaintenance(startedAt + SWEEP_DEADLINE_MS)),
+      };
+    }
+    console.log(JSON.stringify({
+      level: "info",
+      context: "cron job finished",
+      job: cronJob,
+      durationMs: Date.now() - startedAt,
+      ...payload,
+    }));
+    return { status: 200, payload };
+  } finally {
+    await releaseLease(cronJob, token);
+  }
+}
+
 function corsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get("origin");
   if (!origin || !CORS_ORIGINS.includes(origin)) {
@@ -5859,11 +6671,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     if (route === "GET /health" || route === "HEAD /health") {
-      if (configProblems.length > 0) {
+      if (configProblems.length > 0 || cronConfigProblems.length > 0) {
         console.error(JSON.stringify({
           level: "error",
           context: "invalid function configuration",
-          problems: configProblems,
+          problems: [...configProblems, ...cronConfigProblems],
         }));
         return json(
           req,
@@ -5963,6 +6775,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
           result = await claimContribution(req, clientIp);
         } else if (path === "/admin/campaigns") {
           result = await createCampaign(req, clientIp);
+        } else if (
+          seg.length === 3 && seg[0] === "internal" && seg[1] === "cron"
+        ) {
+          result = await handleCron(req, seg[2]);
         }
         if (result) {
           return json(req, result.status, result.payload, {

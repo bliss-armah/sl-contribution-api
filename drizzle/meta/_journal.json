@@ -64,6 +64,13 @@
       "when": 1797347607496,
       "tag": "0008_avatar_storage_bucket",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797350390932,
+      "tag": "0009_cron_sweepers",
+      "breakpoints": true
     }
   ]
 }
