@@ -98,7 +98,7 @@ successful contributions, never stored counters.
 | POST | `/campaigns/:slug/contributions` | - | Start a contribution; see below. Rate-limited |
 | GET | `/contributions/:reference/status` | - | `{ status, amountPesewas, campaign: { title, slug }, createdAt }`; no personal data |
 | POST | `/webhooks/paystack` | Paystack signature | `charge.success`/`charge.failed` (verified server-to-server), `charge.dispute.create`/`.resolve` (recorded, never auto-reversed), `refund.pending`/`.processing`/`.needs-attention` (record provider state), `refund.processed`/`.failed` (finalize/fail only a matched processing refund; anything else audit-flagged); unknown events 200 ignored |
-| GET | `/settings` | - | `{ contributionsEnabled }` (kill switch state) |
+| GET | `/settings` | - | `{ contributionsEnabled, paymentsConfigured }` (kill switch state, whether a Paystack key is set) |
 | GET | `/admin/campaigns/:id/contributions` | Bearer | Paginated (`limit`/`offset`, default 50 max 200, `total`); phone/email masked |
 | GET | `/admin/contributions/:id/reveal` | Bearer | Full phone/email for one contribution; audit-logged |
 | GET | `/admin/campaigns` | Bearer | all statuses, newest first, paginated with `total` |
