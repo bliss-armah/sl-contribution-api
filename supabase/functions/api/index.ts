@@ -15,8 +15,12 @@
  * transactions, atomic status guards, ledger entries, HMAC +
  * server-to-server verify, idempotency and error shapes.
  * Paths, shapes, status codes and error bodies match the Fastify
- * routes exactly. A5 writes (users/admin) are not here; reveal +
- * avatar bytes defer to A5 (audit write / Storage).
+ * routes exactly.
+ * A5: users/admin writes (register, profile, password, claim,
+ * avatar to private Storage bucket served via /uploads/avatars,
+ * admin campaign create/edit, settings kill switch, PII reveal
+ * with fail-closed audit). Route parity complete; A6 is cron +
+ * cutover.
  *
  * Invariants carried over unchanged:
  * - Direct Postgres via postgres-js + Drizzle (prepare:false,
@@ -40,7 +44,7 @@
  *   as Fastify. Argon2 verifies are semaphore-bounded per isolate
  *   so concurrent logins cannot OOM the 256MB worker.
  */
-import { argon2Verify } from "npm:hash-wasm@4.12.0";
+import { argon2id, argon2Verify } from "npm:hash-wasm@4.12.0";
 import { jwtVerify, SignJWT } from "npm:jose@6.1.0";
 import postgres from "npm:postgres@3.4.7";
 import { drizzle } from "npm:drizzle-orm@0.45.4/postgres-js";
@@ -219,6 +223,9 @@ const users = pgTable("users", {
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
 });
 
 const auditLog = pgTable("audit_log", {
@@ -245,6 +252,8 @@ const campaigns = pgTable("campaigns", {
   targetPesewas: bigint("target_pesewas", { mode: "number" }).notNull(),
   status: text("status").notNull(),
   deadline: timestamp("deadline", { withTimezone: true }),
+  createdByAdminId: uuid("created_by_admin_id").notNull(),
+  closedAt: timestamp("closed_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull()
     .defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
@@ -369,6 +378,13 @@ const refunds = pgTable("refunds", {
 const platformSettings = pgTable("platform_settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull(),
+  updatedByAdminId: uuid("updated_by_admin_id"),
+  createdAt: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
 });
 
 // One client per isolate, capped small: many isolates share the
@@ -637,22 +653,29 @@ const ARGON_MAX_QUEUE = 8;
 let argonActive = 0;
 const argonQueue: Array<() => void> = [];
 
-async function verifyPassword(
-  hash: string,
-  password: string,
-): Promise<boolean> {
+async function runArgon<T>(fn: () => Promise<T>): Promise<T> {
   if (argonActive >= ARGON_MAX_CONCURRENT) {
     if (argonQueue.length >= ARGON_MAX_QUEUE) throw rateLimited();
     await new Promise<void>((resolve) => argonQueue.push(resolve));
   }
   argonActive += 1;
   try {
-    return await argon2Verify({ password, hash });
-  } catch {
-    return false;
+    return await fn();
   } finally {
     argonActive -= 1;
     argonQueue.shift()?.();
+  }
+}
+
+async function verifyPassword(
+  hash: string,
+  password: string,
+): Promise<boolean> {
+  try {
+    return await runArgon(() => argon2Verify({ password, hash }));
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    return false;
   }
 }
 
@@ -778,9 +801,8 @@ async function userLogin(req: Request): Promise<unknown> {
 // ---------------------------------------------------------- A3 reads
 // Read routes ported 1:1 from src/routes/*.ts + src/lib/*.ts.
 // Shapes, status codes, masking and privacy rules are identical to
-// Fastify; see each Fastify lib for the rationale. Deferred to A5:
-// GET /admin/contributions/:id/reveal (audit-log write + unmasked
-// PII) and GET /uploads/avatars/:file (local disk; Storage in A5).
+// Fastify; see each Fastify lib for the rationale. Reveal landed in
+// A5 below; avatar bytes serve from Storage in the A5 section.
 
 const notFound = (message = "Not found") =>
   new ApiError(404, "NOT_FOUND", message);
@@ -2174,6 +2196,45 @@ async function handleRead(
   if (path === "/admin/reconciliation") {
     await authenticateAdmin(req);
     return runReconciliation();
+  }
+  if (
+    seg.length === 4 && seg[0] === "admin" && seg[1] === "contributions" &&
+    seg[3] === "reveal"
+  ) {
+    const admin = await authenticateAdmin(req);
+    if (!UUID_RE.test(seg[2])) throw notFound("Contribution not found");
+    const [contribution] = await db
+      .select({
+        id: contributions.id,
+        reference: contributions.reference,
+        contributorPhone: contributions.contributorPhone,
+        contributorEmail: contributions.contributorEmail,
+      })
+      .from(contributions)
+      .where(eq(contributions.id, seg[2]))
+      .limit(1);
+    if (!contribution) throw notFound("Contribution not found");
+    // Fail closed: no audit record, no PII (Fastify parity).
+    const audited = await writeAudit({
+      adminId: admin.id,
+      action: "contribution.reveal_pii",
+      entityType: "contribution",
+      entityId: contribution.id,
+      metadata: { reference: contribution.reference },
+      ipAddress: await resolveClientIp(req),
+    });
+    if (!audited) {
+      throw new ApiError(
+        500,
+        "AUDIT_UNAVAILABLE",
+        "Contact details could not be revealed right now. Please try again.",
+      );
+    }
+    return {
+      id: contribution.id,
+      phone: contribution.contributorPhone,
+      email: contribution.contributorEmail,
+    };
   }
   if (path === "/admin/refund-requests") {
     await authenticateAdmin(req);
@@ -4613,19 +4674,1055 @@ async function rejectRefundRequest(
   };
 }
 
+// ---------------------------------------------------------- A5 writes
+// Users/avatars/admin writes ported 1:1 from src/routes/users.ts,
+// src/routes/campaigns.ts, src/routes/admin.ts, the reveal route in
+// src/routes/contributions.ts and src/lib/{users,avatars,settings,
+// campaigns}.ts. Avatar bytes move from local disk to a PRIVATE
+// Supabase Storage bucket ("avatars", migration 0008): no anon or
+// authenticated storage policies exist, writes happen only here with
+// the service-role key, and bytes are served back through
+// GET /uploads/avatars/:file with Fastify's exact headers, so the
+// stored avatarUrl shape (/uploads/avatars/<32hex>.<ext>) and the UI
+// are unchanged. Public bucket was rejected: it would bypass the
+// CSP/nosniff serving headers and make objects enumerable/deletable
+// policy surface for zero benefit.
+
+const badRequest = (message: string) =>
+  new ApiError(400, "BAD_REQUEST", message);
+
+const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/+$/, "");
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
+  "";
+// Platform auto-injects both; name them if absent so /health fails
+// loudly instead of avatars silently 500/404 (A5 review S1).
+if (!SUPABASE_URL) configProblems.push("SUPABASE_URL: required");
+if (!SUPABASE_SERVICE_ROLE_KEY) {
+  configProblems.push("SUPABASE_SERVICE_ROLE_KEY: required");
+}
+const AVATAR_BUCKET = "avatars";
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+const AVATAR_FILENAME_RE = /^[0-9a-f]{32}\.(jpg|png|webp)$/;
+
+// lib/users.ts impersonation guard, identical normalization/terms.
+const RESERVED_USERNAMES = new Set([
+  "me",
+  "login",
+  "register",
+  "admin",
+  "leaderboard",
+  "leaderboards",
+  "users",
+  "user",
+  "campaigns",
+  "contributions",
+  "uploads",
+  "settings",
+  "health",
+  "starlegends",
+  "support",
+]);
+const IMPERSONATION_TERMS = [
+  "starlegends",
+  "admin",
+  "support",
+  "official",
+  "moderator",
+  "sprintelex",
+  "paystack",
+];
+const LEET_FOLD: Record<string, string> = {
+  "0": "o",
+  "1": "i",
+  "3": "e",
+  "4": "a",
+  "5": "s",
+  "7": "t",
+  "@": "a",
+  "$": "s",
+};
+function normalizeForReservedCheck(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9@$]+/g, "")
+    .replace(/\d+$/g, "")
+    .replace(/[013457@$]/g, (ch) => LEET_FOLD[ch] ?? ch)
+    .replace(/[^a-z0-9]+/g, "");
+}
+function normalizedVariants(value: string): string[] {
+  const base = value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const stripFirst = normalizeForReservedCheck(value);
+  const leetFirst = base
+    .replace(/[013457@$]/g, (ch) => LEET_FOLD[ch] ?? ch)
+    .replace(/[^a-z0-9]+/g, "")
+    .replace(/\d+$/g, "");
+  return [...new Set([stripFirst, leetFirst])];
+}
+function isImpersonatingName(value: string): boolean {
+  return normalizedVariants(value).some((normalized) =>
+    IMPERSONATION_TERMS.some((term) => normalized.includes(term))
+  );
+}
+function isReservedUsername(value: string): boolean {
+  if (
+    normalizedVariants(value).some((normalized) =>
+      RESERVED_USERNAMES.has(normalized)
+    )
+  ) {
+    return true;
+  }
+  return isImpersonatingName(value);
+}
+const INVISIBLE_FORMAT_RE =
+  // deno-lint-ignore no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+
+function randomHex(bytes: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+function usernameSlug(displayName: string): string {
+  const folded = displayName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  let slug = folded.slice(0, 30).replace(/_+$/g, "");
+  if (slug.length < 3) slug = slug ? `${slug}_user` : "user";
+  if (isReservedUsername(slug)) slug = `user_${randomHex(4)}`;
+  return slug;
+}
+function usernameCandidate(base: string, attempt: number): string {
+  if (attempt <= 1) return base;
+  const suffix = String(attempt);
+  return `${base.slice(0, 30 - suffix.length).replace(/_+$/g, "")}${suffix}`;
+}
+
+// deno-lint-ignore no-explicit-any
+function toPrivateUser(user: any) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    username: user.username,
+    avatarUrl: user.avatarUrl,
+    leaderboardOptOut: user.leaderboardOptOut,
+    createdAt: user.createdAt.toISOString(),
+  };
+}
+
+function uniqueViolationConstraint(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) return null;
+  const record = error as {
+    code?: unknown;
+    constraint?: unknown;
+    cause?: unknown;
+  };
+  if (record.code === "23505") {
+    return typeof record.constraint === "string" ? record.constraint : "";
+  }
+  return record.cause ? uniqueViolationConstraint(record.cause) : null;
+}
+
+const emailInput = z.string().trim().toLowerCase().pipe(z.email().max(254));
+const passwordInput = z.string().min(8).max(200);
+const displayNameInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .refine((value) => !INVISIBLE_FORMAT_RE.test(value), {
+    message:
+      "displayName must not contain invisible or bidi control characters",
+  })
+  .refine((value) => !isImpersonatingName(value), {
+    message: "That display name is not available",
+  });
+const registerBody = z.object({
+  email: emailInput,
+  password: passwordInput,
+  displayName: displayNameInput,
+});
+const patchMeBody = z
+  .object({
+    displayName: displayNameInput.optional(),
+    username: z
+      .string()
+      .regex(USERNAME_RE, "username must match ^[a-z0-9_]{3,30}$")
+      .optional(),
+    leaderboardOptOut: z.boolean().optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0, {
+    message: "at least one field must be provided",
+  });
+const passwordBody = z.object({
+  currentPassword: z.string().min(1).max(200),
+  newPassword: passwordInput,
+});
+const claimBody = z.object({
+  reference: z.string().trim().min(1).max(100),
+  phone: ghanaPhone,
+});
+
+async function hashPassword(password: string): Promise<string> {
+  // Same params as node-argon2 defaults (m=65536,t=3,p=4); encoded
+  // output cross-verified with Fastify's argon2 in A5 spike check.
+  // Shares the verify semaphore: hashing allocates the same ~64MiB.
+  return await runArgon(() =>
+    argon2id({
+      password,
+      salt: crypto.getRandomValues(new Uint8Array(16)),
+      parallelism: 4,
+      iterations: 3,
+      memorySize: 65536,
+      hashLength: 32,
+      outputType: "encoded",
+    })
+  );
+}
+
+async function registerUser(req: Request, clientIp: string) {
+  const ipCount = await countAttempt(`register-ip:${clientIp}`);
+  if (ipCount > 10) throw rateLimited();
+  const input = registerBody.parse(await readJsonBody(req));
+  const passwordHash = await hashPassword(input.password);
+  const base = usernameSlug(input.displayName);
+  for (let attempt = 1; attempt <= 100; attempt += 1) {
+    const username = usernameCandidate(base, attempt);
+    try {
+      const [created] = await getDb()
+        .insert(users)
+        .values({
+          email: input.email,
+          passwordHash,
+          displayName: input.displayName,
+          username,
+        })
+        .returning();
+      if (!created) throw new Error("user insert returned no row");
+      const token = await signToken(
+        {
+          sub: created.id,
+          email: created.email,
+          role: "user",
+          tv: created.tokenVersion,
+        },
+        "7d",
+      );
+      return { status: 201, payload: { token, user: toPrivateUser(created) } };
+    } catch (error) {
+      const constraint = uniqueViolationConstraint(error);
+      if (constraint === null) throw error;
+      if (constraint.includes("email")) {
+        throw conflict(
+          "EMAIL_TAKEN",
+          "An account with this email already exists",
+        );
+      }
+      if (constraint.includes("username")) continue;
+      const [byEmail] = await getDb()
+        .select({ id: users.id })
+        .from(users)
+        .where(sql`lower(${users.email}) = ${input.email}`)
+        .limit(1);
+      if (byEmail) {
+        throw conflict(
+          "EMAIL_TAKEN",
+          "An account with this email already exists",
+        );
+      }
+      continue;
+    }
+  }
+  throw conflict(
+    "USERNAME_TAKEN",
+    "Could not allocate a username, please try a different display name",
+  );
+}
+
+async function patchMe(req: Request, clientIp: string) {
+  const before = await authenticateUser(req);
+  const input = patchMeBody.parse(await readJsonBody(req));
+  if (input.username !== undefined && isReservedUsername(input.username)) {
+    throw badRequest("That username is not available");
+  }
+  try {
+    const [updated] = await getDb()
+      .update(users)
+      .set({
+        ...(input.displayName !== undefined
+          ? { displayName: input.displayName }
+          : {}),
+        ...(input.username !== undefined ? { username: input.username } : {}),
+        ...(input.leaderboardOptOut !== undefined
+          ? { leaderboardOptOut: input.leaderboardOptOut }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, before.id))
+      .returning();
+    if (!updated) throw unauthorized("Invalid or expired token");
+    const changes: Array<{
+      action: string;
+      metadata: Record<string, unknown>;
+    }> = [];
+    if (updated.username !== before.username) {
+      changes.push({
+        action: "user.username_change",
+        metadata: {
+          userId: updated.id,
+          from: before.username,
+          to: updated.username,
+        },
+      });
+    }
+    if (updated.displayName !== before.displayName) {
+      changes.push({
+        action: "user.display_name_change",
+        metadata: {
+          userId: updated.id,
+          from: before.displayName,
+          to: updated.displayName,
+        },
+      });
+    }
+    if (updated.leaderboardOptOut !== before.leaderboardOptOut) {
+      changes.push({
+        action: "user.leaderboard_opt_out_change",
+        metadata: {
+          userId: updated.id,
+          from: before.leaderboardOptOut,
+          to: updated.leaderboardOptOut,
+        },
+      });
+    }
+    for (const change of changes) {
+      await writeAudit({
+        adminId: null,
+        action: change.action,
+        entityType: "user",
+        entityId: updated.id,
+        metadata: change.metadata,
+        ipAddress: clientIp,
+      });
+    }
+    return { status: 200, payload: { user: toPrivateUser(updated) } };
+  } catch (error) {
+    const constraint = uniqueViolationConstraint(error);
+    if (constraint !== null && input.username !== undefined) {
+      throw conflict("USERNAME_TAKEN", "That username is already taken");
+    }
+    throw error;
+  }
+}
+
+async function changePassword(req: Request, clientIp: string) {
+  const ipCount = await countAttempt(`password-ip:${clientIp}`);
+  if (ipCount > 10) throw rateLimited();
+  const authUser = await authenticateUser(req);
+  const input = passwordBody.parse(await readJsonBody(req));
+  const throttleKey = `password:${authUser.id}`;
+  if (await failureCount(throttleKey) >= 10) throw rateLimited();
+  const [user] = await getDb()
+    .select()
+    .from(users)
+    .where(eq(users.id, authUser.id))
+    .limit(1);
+  if (!user || !user.isActive) throw unauthorized("Invalid or expired token");
+  const currentOk = await verifyPassword(
+    user.passwordHash,
+    input.currentPassword,
+  );
+  if (!currentOk) {
+    await countAttempt(throttleKey);
+    throw unauthorized("Current password is incorrect");
+  }
+  if (input.newPassword === input.currentPassword) {
+    throw badRequest("New password must differ from the current password");
+  }
+  const [updated] = await getDb()
+    .update(users)
+    .set({
+      passwordHash: await hashPassword(input.newPassword),
+      tokenVersion: sql`${users.tokenVersion} + 1`,
+      updatedAt: new Date(),
+    })
+    .where(eq(users.id, user.id))
+    .returning();
+  if (!updated) throw unauthorized("Invalid or expired token");
+  await clearWindow(throttleKey);
+  await writeAudit({
+    adminId: null,
+    action: "user.password_change",
+    entityType: "user",
+    entityId: user.id,
+    metadata: { userId: user.id },
+    ipAddress: clientIp,
+  });
+  const token = await signToken(
+    {
+      sub: updated.id,
+      email: updated.email,
+      role: "user",
+      tv: updated.tokenVersion,
+    },
+    "7d",
+  );
+  return { status: 200, payload: { success: true, token } };
+}
+
+async function claimContribution(req: Request, clientIp: string) {
+  const ipCount = await countAttempt(`claim-ip:${clientIp}`);
+  if (ipCount > 10) throw rateLimited();
+  const authUser = await authenticateUser(req);
+  const input = claimBody.parse(await readJsonBody(req));
+  const throttleKey = `claim:${authUser.id}`;
+  if (await failureCount(throttleKey) >= 10) throw rateLimited();
+  const generic = async () => {
+    await countAttempt(throttleKey);
+    return badRequest(
+      "That contribution could not be claimed. Check the reference and phone number and try again.",
+    );
+  };
+  const [contribution] = await getDb()
+    .select()
+    .from(contributions)
+    .where(eq(contributions.reference, input.reference))
+    .limit(1);
+  if (
+    !contribution ||
+    contribution.status !== "success" ||
+    contribution.userId !== null ||
+    contribution.contributorPhone !== input.phone
+  ) {
+    throw await generic();
+  }
+  const [claimed] = await getDb()
+    .update(contributions)
+    .set({ userId: authUser.id, updatedAt: new Date() })
+    .where(
+      and(
+        eq(contributions.id, contribution.id),
+        isNull(contributions.userId),
+        eq(contributions.status, "success"),
+        eq(contributions.contributorPhone, input.phone),
+      ),
+    )
+    .returning();
+  if (!claimed) throw await generic();
+  await clearWindow(throttleKey);
+  await writeAudit({
+    adminId: null,
+    action: "contribution.claim",
+    entityType: "contribution",
+    entityId: claimed.id,
+    metadata: { userId: authUser.id, reference: claimed.reference },
+    ipAddress: clientIp,
+  });
+  const [campaign] = await getDb()
+    .select({ title: campaigns.title, slug: campaigns.slug })
+    .from(campaigns)
+    .where(eq(campaigns.id, claimed.campaignId))
+    .limit(1);
+  return {
+    status: 200,
+    payload: {
+      claimed: true,
+      contribution: {
+        reference: claimed.reference,
+        campaign: campaign ?? { title: null, slug: null },
+        amountPesewas: Number(claimed.amountPesewas),
+        chargedPesewas: Number(claimed.chargedPesewas),
+        status: claimed.status,
+        anonymous: claimed.isAnonymous,
+        createdAt: claimed.createdAt.toISOString(),
+      },
+    },
+  };
+}
+
+// ---- Avatar: magic bytes + metadata strip, lib/avatars.ts port ----
+type AvatarKind = "jpeg" | "png" | "webp";
+const AVATAR_KIND_INFO: Record<
+  AvatarKind,
+  { ext: string; contentType: string }
+> = {
+  jpeg: { ext: "jpg", contentType: "image/jpeg" },
+  png: { ext: "png", contentType: "image/png" },
+  webp: { ext: "webp", contentType: "image/webp" },
+};
+function sniffAvatarKind(buffer: Uint8Array): AvatarKind | null {
+  if (
+    buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  ) return "jpeg";
+  if (
+    buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 &&
+    buffer[2] === 0x4e && buffer[3] === 0x47 && buffer[4] === 0x0d &&
+    buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) return "png";
+  const ascii = (start: number, end: number) =>
+    String.fromCharCode(...buffer.subarray(start, end));
+  if (
+    buffer.length >= 12 && ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP"
+  ) return "webp";
+  return null;
+}
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+function stripJpeg(buffer: Uint8Array): Uint8Array | null {
+  const parts: Uint8Array[] = [buffer.subarray(0, 2)];
+  let offset = 2;
+  const view = new DataView(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  );
+  while (offset + 4 <= buffer.length) {
+    if (buffer[offset] !== 0xff) return null;
+    const marker = buffer[offset + 1];
+    if (marker === 0xda) {
+      parts.push(buffer.subarray(offset));
+      return concatBytes(parts);
+    }
+    if (marker === 0xd9) return null;
+    const length = view.getUint16(offset + 2);
+    if (length < 2 || offset + 2 + length > buffer.length) return null;
+    const drop = marker === 0xe1 || marker === 0xed || marker === 0xfe;
+    if (!drop) parts.push(buffer.subarray(offset, offset + 2 + length));
+    offset += 2 + length;
+  }
+  return null;
+}
+const PNG_KEEP = new Set([
+  "IHDR",
+  "PLTE",
+  "tRNS",
+  "IDAT",
+  "IEND",
+  "gAMA",
+  "cHRM",
+  "sRGB",
+  "iCCP",
+  "sBIT",
+  "bKGD",
+  "pHYs",
+]);
+function stripPng(buffer: Uint8Array): Uint8Array | null {
+  const parts: Uint8Array[] = [buffer.subarray(0, 8)];
+  let offset = 8;
+  let sawIdat = false;
+  const view = new DataView(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  );
+  while (offset + 12 <= buffer.length) {
+    const length = view.getUint32(offset);
+    const type = String.fromCharCode(
+      ...buffer.subarray(offset + 4, offset + 8),
+    );
+    const end = offset + 12 + length;
+    if (end > buffer.length) return null;
+    if (type === "IDAT") sawIdat = true;
+    if (PNG_KEEP.has(type)) parts.push(buffer.subarray(offset, end));
+    offset = end;
+    if (type === "IEND") return sawIdat ? concatBytes(parts) : null;
+  }
+  return null;
+}
+function stripWebp(buffer: Uint8Array): Uint8Array | null {
+  const chunks: Uint8Array[] = [];
+  let offset = 12;
+  let sawImage = false;
+  const view = new DataView(
+    buffer.buffer,
+    buffer.byteOffset,
+    buffer.byteLength,
+  );
+  while (offset + 8 <= buffer.length) {
+    const id = String.fromCharCode(...buffer.subarray(offset, offset + 4));
+    const size = view.getUint32(offset + 4, true);
+    const end = offset + 8 + size + (size % 2);
+    if (end > buffer.length) return null;
+    if (id === "VP8 " || id === "VP8L" || id === "VP8X") sawImage = true;
+    if (id !== "EXIF" && id !== "XMP ") {
+      const chunk = new Uint8Array(buffer.subarray(offset, end));
+      if (id === "VP8X" && size >= 1) chunk[8] = chunk[8] & ~0x08 & ~0x04;
+      chunks.push(chunk);
+    }
+    offset = end;
+  }
+  if (!sawImage || offset !== buffer.length) return null;
+  const body = concatBytes([new TextEncoder().encode("WEBP"), ...chunks]);
+  const header = new Uint8Array(8);
+  header.set(new TextEncoder().encode("RIFF"), 0);
+  new DataView(header.buffer).setUint32(4, body.length, true);
+  return concatBytes([header, body]);
+}
+function stripAvatarMetadata(
+  buffer: Uint8Array,
+  kind: AvatarKind,
+): Uint8Array | null {
+  if (kind === "jpeg") return stripJpeg(buffer);
+  if (kind === "png") return stripPng(buffer);
+  return stripWebp(buffer);
+}
+
+function avatarFilenameFromUrl(avatarUrl: string | null): string | null {
+  if (!avatarUrl) return null;
+  const prefix = "/uploads/avatars/";
+  if (!avatarUrl.startsWith(prefix)) return null;
+  const filename = avatarUrl.slice(prefix.length);
+  return AVATAR_FILENAME_RE.test(filename) ? filename : null;
+}
+
+function storageHeaders(
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    ...extra,
+  };
+}
+async function storageUpload(
+  filename: string,
+  bytes: Uint8Array,
+  contentType: string,
+): Promise<void> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error("avatar storage is not configured");
+  }
+  const res = await fetch(
+    `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${filename}`,
+    {
+      method: "POST",
+      headers: storageHeaders({
+        "Content-Type": contentType,
+        "x-upsert": "false",
+      }),
+      body: bytes as BodyInit,
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`avatar storage upload failed (${res.status})`);
+  }
+  await res.body?.cancel().catch(() => {});
+}
+async function storageDelete(filename: string): Promise<void> {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return;
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${filename}`,
+      {
+        method: "DELETE",
+        headers: storageHeaders(),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!res.ok && res.status !== 404) {
+      logError(
+        new Error(`avatar storage delete failed (${res.status})`),
+        "avatar delete",
+      );
+    }
+    await res.body?.cancel().catch(() => {});
+  } catch {
+    // Best-effort, same as deleteAvatarFile: DB row is source of truth.
+  }
+}
+async function deleteAvatarObject(avatarUrl: string | null): Promise<void> {
+  const filename = avatarFilenameFromUrl(avatarUrl);
+  if (filename) await storageDelete(filename);
+}
+
+async function uploadAvatar(req: Request, clientIp: string) {
+  const ipCount = await countAttempt(`avatar-ip:${clientIp}`, 3600);
+  if (ipCount > 20) throw rateLimited(3600);
+  const authUser = await authenticateUser(req);
+  const mediaType = (req.headers.get("content-type") ?? "")
+    .split(";")[0].trim().toLowerCase();
+  if (mediaType !== "multipart/form-data") {
+    throw badRequest("Avatar upload must be multipart/form-data");
+  }
+  const declared = Number(req.headers.get("content-length") ?? "0");
+  if (declared > AVATAR_MAX_BYTES + 64 * 1024) {
+    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+  }
+  // Stream with a hard cap BEFORE parsing (A5 review M1): declared
+  // length can lie or be absent (chunked), and formData() buffers
+  // every part. Fastify enforces fileSize while streaming; mirror
+  // it so one huge body cannot OOM the 256MB isolate.
+  const cap = AVATAR_MAX_BYTES + 64 * 1024;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (req.body) {
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError(
+          413,
+          "FILE_TOO_LARGE",
+          "Avatar must be at most 2 MB",
+        );
+      }
+      chunks.push(value);
+    }
+  }
+  let form: FormData;
+  try {
+    form = await new Request(req.url, {
+      method: "POST",
+      headers: req.headers,
+      body: concatBytes(chunks) as BodyInit,
+    }).formData();
+  } catch {
+    throw badRequest("Avatar upload must be multipart/form-data");
+  }
+  // Fastify multipart limits: files 1, fields 5 (src/index.ts).
+  let file: File | null = null;
+  let fileCount = 0;
+  let fieldCount = 0;
+  for (const value of form.values()) {
+    if (value instanceof File) {
+      fileCount += 1;
+      file ??= value;
+    } else {
+      fieldCount += 1;
+    }
+  }
+  if (fileCount > 1 || fieldCount > 5) {
+    throw new ApiError(413, "FILE_TOO_LARGE", "Uploaded file is too large");
+  }
+  if (!file) throw badRequest("No avatar file was uploaded");
+  if (file.size > AVATAR_MAX_BYTES) {
+    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+  }
+  const buffer = new Uint8Array(await file.arrayBuffer());
+  if (buffer.byteLength > AVATAR_MAX_BYTES) {
+    throw new ApiError(413, "FILE_TOO_LARGE", "Avatar must be at most 2 MB");
+  }
+  const kind = sniffAvatarKind(buffer);
+  const cleaned = kind ? stripAvatarMetadata(buffer, kind) : null;
+  if (!kind || !cleaned) {
+    throw new ApiError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Avatar must be a JPEG, PNG or WebP image",
+    );
+  }
+  const filename = `${randomHex(16)}.${AVATAR_KIND_INFO[kind].ext}`;
+  const avatarUrl = `/uploads/avatars/${filename}`;
+  const previous = authUser.avatarUrl;
+  await storageUpload(filename, cleaned, AVATAR_KIND_INFO[kind].contentType);
+  try {
+    const [updated] = await getDb()
+      .update(users)
+      .set({ avatarUrl, updatedAt: new Date() })
+      .where(eq(users.id, authUser.id))
+      .returning();
+    if (!updated) throw unauthorized("Invalid or expired token");
+    if (previous && previous !== avatarUrl) {
+      await deleteAvatarObject(previous);
+    }
+    await writeAudit({
+      adminId: null,
+      action: "user.avatar_update",
+      entityType: "user",
+      entityId: updated.id,
+      metadata: { userId: updated.id },
+      ipAddress: clientIp,
+    });
+    return { status: 200, payload: { user: toPrivateUser(updated) } };
+  } catch (error) {
+    await storageDelete(filename);
+    throw error;
+  }
+}
+
+async function deleteAvatar(req: Request, clientIp: string) {
+  const authUser = await authenticateUser(req);
+  const previous = authUser.avatarUrl;
+  const [updated] = await getDb()
+    .update(users)
+    .set({ avatarUrl: null, updatedAt: new Date() })
+    .where(eq(users.id, authUser.id))
+    .returning();
+  if (!updated) throw unauthorized("Invalid or expired token");
+  await deleteAvatarObject(previous);
+  await writeAudit({
+    adminId: null,
+    action: "user.avatar_delete",
+    entityType: "user",
+    entityId: updated.id,
+    metadata: { userId: updated.id },
+    ipAddress: clientIp,
+  });
+  return { status: 200, payload: { user: toPrivateUser(updated) } };
+}
+
+async function serveAvatar(
+  req: Request,
+  filename: string,
+): Promise<Response> {
+  const { file } = z.object({ file: z.string().min(1).max(100) })
+    .parse({ file: filename });
+  if (!AVATAR_FILENAME_RE.test(file)) throw notFound("Avatar not found");
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw notFound("Avatar not found");
+  }
+  const res = await fetch(
+    `${SUPABASE_URL}/storage/v1/object/${AVATAR_BUCKET}/${file}`,
+    { headers: storageHeaders(), signal: AbortSignal.timeout(10_000) },
+  );
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw notFound("Avatar not found");
+  }
+  const ext = file.slice(file.lastIndexOf(".") + 1);
+  const kind = (Object.keys(AVATAR_KIND_INFO) as AvatarKind[]).find(
+    (key) => AVATAR_KIND_INFO[key].ext === ext,
+  );
+  return new Response(res.body, {
+    status: 200,
+    headers: {
+      "Content-Type": kind
+        ? AVATAR_KIND_INFO[kind].contentType
+        : "application/octet-stream",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": "inline",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cache-Control": "public, max-age=86400",
+      // Browser cache parity with Fastify, but never CDN-cache:
+      // a replaced/deleted avatar must retract immediately
+      // (A5 live test: CDN served deleted bytes with 200).
+      "CDN-Cache-Control": "no-store",
+      ...corsHeaders(req),
+    },
+  });
+}
+
+// ---- Admin writes ---------------------------------------------------
+const campaignStatusInput = z.enum(["draft", "active", "paused", "closed"]);
+const deadlineInput = z
+  .iso.datetime({ offset: true })
+  .refine((value) => new Date(value).getTime() > Date.now(), {
+    message: "deadline must be in the future",
+  });
+const campaignFields = z.object({
+  title: z.string().trim().min(3).max(120),
+  story: z.string().trim().min(20),
+  targetAmountPesewas: z
+    .number()
+    .int("targetAmountPesewas must be an integer number of pesewas")
+    .positive()
+    .max(Number.MAX_SAFE_INTEGER),
+  deadline: deadlineInput,
+  status: campaignStatusInput.optional(),
+  photoUrl: z.url().nullable().optional(),
+  category: z.string().trim().min(1).max(80).nullable().optional(),
+});
+const createCampaignBody = campaignFields.extend({
+  status: campaignStatusInput.default("draft"),
+});
+const patchCampaignBody = campaignFields.partial().refine(
+  (value) => Object.keys(value).length > 0,
+  { message: "at least one field must be provided" },
+);
+
+function slugifyTitle(title: string): string {
+  const slug = title
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80)
+    .replace(/-+$/g, "");
+  return slug || "campaign";
+}
+async function uniqueSlug(title: string): Promise<string> {
+  const base = slugifyTitle(title);
+  for (let attempt = 1; attempt <= 100; attempt++) {
+    const candidate = attempt === 1 ? base : `${base}-${attempt}`;
+    const existing = await getDb()
+      .select({ id: campaigns.id })
+      .from(campaigns)
+      .where(eq(campaigns.slug, candidate))
+      .limit(1);
+    if (existing.length === 0) return candidate;
+  }
+  return `${base}-${Date.now()}`;
+}
+async function getCampaignById(id: string) {
+  const rows = await campaignQuery().where(eq(campaigns.id, id));
+  return rows[0] ? campaignToResponse(rows[0]) : undefined;
+}
+
+async function createCampaign(req: Request, clientIp: string) {
+  const admin = await authenticateAdmin(req);
+  // Fastify bodyLimit default 1MiB; story has no max (A5 review M2).
+  const input = createCampaignBody.parse(
+    await readJsonBody(req, 1024 * 1024),
+  );
+  // Slug race hardening vs Fastify (which 500s on a lost race): retry
+  // with the next free slug on unique violation. Success shape same.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const slug = await uniqueSlug(input.title);
+    try {
+      const [created] = await getDb()
+        .insert(campaigns)
+        .values({
+          slug,
+          title: input.title,
+          story: input.story,
+          photoUrl: input.photoUrl ?? null,
+          category: input.category ?? null,
+          targetPesewas: input.targetAmountPesewas,
+          deadline: new Date(input.deadline),
+          status: input.status,
+          createdByAdminId: admin.id,
+          closedAt: input.status === "closed" ? new Date() : null,
+        })
+        .returning({ id: campaigns.id });
+      if (!created) throw new Error("campaign insert returned no row");
+      await writeAudit({
+        adminId: admin.id,
+        action: "campaign.create",
+        entityType: "campaign",
+        entityId: created.id,
+        metadata: { slug, status: input.status },
+        ipAddress: clientIp,
+      });
+      return {
+        status: 201,
+        payload: { campaign: await getCampaignById(created.id) },
+      };
+    } catch (error) {
+      if (uniqueViolationConstraint(error) !== null && attempt < 4) continue;
+      throw error;
+    }
+  }
+  throw new Error("campaign insert failed");
+}
+
+async function patchCampaign(req: Request, id: string, clientIp: string) {
+  const admin = await authenticateAdmin(req);
+  if (!UUID_RE.test(id)) throw notFound("Campaign not found");
+  const input = patchCampaignBody.parse(
+    await readJsonBody(req, 1024 * 1024),
+  );
+  const [updated] = await getDb()
+    .update(campaigns)
+    .set({
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.story !== undefined ? { story: input.story } : {}),
+      ...(input.photoUrl !== undefined ? { photoUrl: input.photoUrl } : {}),
+      ...(input.category !== undefined ? { category: input.category } : {}),
+      ...(input.targetAmountPesewas !== undefined
+        ? { targetPesewas: input.targetAmountPesewas }
+        : {}),
+      ...(input.deadline !== undefined
+        ? { deadline: new Date(input.deadline) }
+        : {}),
+      ...(input.status !== undefined
+        ? {
+          status: input.status,
+          closedAt: input.status === "closed" ? new Date() : null,
+        }
+        : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(campaigns.id, id))
+    .returning({ id: campaigns.id });
+  if (!updated) throw notFound("Campaign not found");
+  await writeAudit({
+    adminId: admin.id,
+    action: "campaign.update",
+    entityType: "campaign",
+    entityId: updated.id,
+    metadata: { fields: Object.keys(input) },
+    ipAddress: clientIp,
+  });
+  return {
+    status: 200,
+    payload: { campaign: await getCampaignById(updated.id) },
+  };
+}
+
+async function patchSettings(req: Request, clientIp: string) {
+  const admin = await authenticateAdmin(req);
+  const input = z.object({ contributionsEnabled: z.boolean() })
+    .parse(await readJsonBody(req));
+  const previous = await getContributionsEnabled();
+  await getDb()
+    .insert(platformSettings)
+    .values({
+      key: "contributions_enabled",
+      value: input.contributionsEnabled,
+      updatedByAdminId: admin.id,
+    })
+    .onConflictDoUpdate({
+      target: platformSettings.key,
+      set: {
+        value: input.contributionsEnabled,
+        updatedByAdminId: admin.id,
+        updatedAt: new Date(),
+      },
+    });
+  await writeAudit({
+    adminId: admin.id,
+    action: "settings.contributions_enabled",
+    entityType: "platform_settings",
+    metadata: { previous, contributionsEnabled: input.contributionsEnabled },
+    ipAddress: clientIp,
+  });
+  return {
+    status: 200,
+    payload: { contributionsEnabled: input.contributionsEnabled },
+  };
+}
+
 // ------------------------------------------------------------- router
 
 // Login bodies are tiny; cap well under Fastify's 1MiB bodyLimit
 // so one caller cannot buffer the worker's memory.
 const MAX_BODY_BYTES = 16 * 1024;
 
-async function readJsonBody(req: Request): Promise<unknown> {
+async function readJsonBody(
+  req: Request,
+  cap: number = MAX_BODY_BYTES,
+): Promise<unknown> {
   const mediaType = (req.headers.get("content-type") ?? "")
     .split(";")[0]
     .trim()
     .toLowerCase();
   const declared = Number(req.headers.get("content-length") ?? "0");
-  if (declared > MAX_BODY_BYTES) {
+  if (declared > cap) {
     throw new ApiError(413, "FILE_TOO_LARGE", "Uploaded file is too large");
   }
   // Stream with a hard cap; never buffer unbounded input.
@@ -4637,7 +5734,7 @@ async function readJsonBody(req: Request): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_BODY_BYTES) {
+      if (total > cap) {
         await reader.cancel().catch(() => {});
         throw new ApiError(
           413,
@@ -4856,6 +5953,62 @@ Deno.serve(async (req: Request): Promise<Response> => {
           seg[1] === "refund-requests" && seg[3] === "reject"
         ) {
           result = await rejectRefundRequest(req, seg[2], clientIp);
+        } else if (path === "/users/register") {
+          result = await registerUser(req, clientIp);
+        } else if (path === "/users/me/password") {
+          result = await changePassword(req, clientIp);
+        } else if (path === "/users/me/avatar") {
+          result = await uploadAvatar(req, clientIp);
+        } else if (path === "/users/me/claim") {
+          result = await claimContribution(req, clientIp);
+        } else if (path === "/admin/campaigns") {
+          result = await createCampaign(req, clientIp);
+        }
+        if (result) {
+          return json(req, result.status, result.payload, {
+            "Cache-Control": "no-store",
+          });
+        }
+      }
+    }
+
+    if (req.method === "PATCH" || req.method === "DELETE") {
+      if (configProblems.length > 0) {
+        console.error(JSON.stringify({
+          level: "error",
+          context: "invalid function configuration",
+          problems: configProblems,
+        }));
+        return json(
+          req,
+          500,
+          errorBody(
+            "INTERNAL_ERROR",
+            "Something went wrong. Please try again.",
+          ),
+        );
+      }
+      const seg = path.split("/").slice(1).map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          throw new ApiError(400, "BAD_REQUEST", "Malformed request");
+        }
+      });
+      if (!seg.some((s) => s === "")) {
+        const clientIp = await resolveClientIp(req);
+        let result: { status: number; payload: unknown } | undefined;
+        if (req.method === "PATCH" && path === "/users/me") {
+          result = await patchMe(req, clientIp);
+        } else if (req.method === "PATCH" && path === "/admin/settings") {
+          result = await patchSettings(req, clientIp);
+        } else if (
+          req.method === "PATCH" && seg.length === 3 &&
+          seg[0] === "admin" && seg[1] === "campaigns"
+        ) {
+          result = await patchCampaign(req, seg[2], clientIp);
+        } else if (req.method === "DELETE" && path === "/users/me/avatar") {
+          result = await deleteAvatar(req, clientIp);
         }
         if (result) {
           return json(req, result.status, result.payload, {
@@ -4880,6 +6033,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
             "Something went wrong. Please try again.",
           ),
         );
+      }
+      const avatarMatch = path.match(/^\/uploads\/avatars\/([^/]+)$/);
+      if (avatarMatch) {
+        let file = avatarMatch[1];
+        try {
+          file = decodeURIComponent(file);
+        } catch {
+          throw new ApiError(400, "BAD_REQUEST", "Malformed request");
+        }
+        return await serveAvatar(req, file);
       }
       const payload = await handleRead(req, path, new URL(req.url));
       if (payload !== undefined) {

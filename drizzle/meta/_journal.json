@@ -57,6 +57,13 @@
       "when": 1797344161577,
       "tag": "0007_rate_limit_windows",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797347607496,
+      "tag": "0008_avatar_storage_bucket",
+      "breakpoints": true
     }
   ]
 }
