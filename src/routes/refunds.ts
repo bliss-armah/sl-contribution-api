@@ -265,14 +265,31 @@ export async function refundRoutes(app: FastifyInstance): Promise<void> {
       if (!contribution || contribution.status !== 'success') {
         // Contribution left success by another path (e.g. webhook
         // finalized a dashboard refund). Do not call Paystack again.
-        await getDb()
+        // Guarded claim-back (A4 review M1): a concurrent
+        // refund.processed webhook/sweeper may have finalized
+        // this refund; only a still-processing row may move to
+        // failed, never processed -> failed.
+        const [failedRow] = await getDb()
           .update(refunds)
           .set({
             status: 'failed',
             failureReason: 'contribution_not_success',
             updatedAt: new Date(),
           })
-          .where(eq(refunds.id, refundId));
+          .where(
+            and(eq(refunds.id, refundId), eq(refunds.status, 'processing')),
+          )
+          .returning({ id: refunds.id });
+        if (!failedRow) {
+          const current = await getRefundResponse(refundId);
+          if (current?.status === 'processed') {
+            return { refundRequest: current };
+          }
+          throw conflict(
+            'REFUND_IN_PROGRESS',
+            'This refund is already being processed',
+          );
+        }
         throw conflict(
           'CONTRIBUTION_NOT_REFUNDABLE',
           'This contribution is no longer in a refundable state',

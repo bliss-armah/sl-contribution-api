@@ -1,5 +1,5 @@
 /**
- * Star Legends API, Supabase Edge Function port (Phases A2+A3).
+ * Star Legends API, Supabase Edge Function port (Phases A2-A4).
  *
  * Single function `api`, verify_jwt off: this code does its own
  * HS256 role-claim auth, identical contract to the Fastify API in
@@ -8,9 +8,15 @@
  * A2: GET /health, POST /auth/login (admin), POST /users/login.
  * A3: every GET read route (campaigns, leaderboards, profiles,
  * settings, admin reads, refund list, reconciliation, status).
+ * A4: money writes (contribution create/initialize, Paystack
+ * webhook + credit, maker-checker refunds) ported 1:1 from
+ * src/routes/{contributions,webhooks,refunds}.ts and
+ * src/lib/{credit,refunds,paystack,money,receipts}.ts: same
+ * transactions, atomic status guards, ledger entries, HMAC +
+ * server-to-server verify, idempotency and error shapes.
  * Paths, shapes, status codes and error bodies match the Fastify
- * routes exactly. Writes (A4 money, A5 users/admin) are not here;
- * reveal + avatar bytes defer to A5 (audit write / Storage).
+ * routes exactly. A5 writes (users/admin) are not here; reveal +
+ * avatar bytes defer to A5 (audit write / Storage).
  *
  * Invariants carried over unchanged:
  * - Direct Postgres via postgres-js + Drizzle (prepare:false,
@@ -38,7 +44,16 @@ import { argon2Verify } from "npm:hash-wasm@4.12.0";
 import { jwtVerify, SignJWT } from "npm:jose@6.1.0";
 import postgres from "npm:postgres@3.4.7";
 import { drizzle } from "npm:drizzle-orm@0.45.4/postgres-js";
-import { and, asc, desc, eq, inArray, sql } from "npm:drizzle-orm@0.45.4";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  or,
+  sql,
+} from "npm:drizzle-orm@0.45.4";
 import {
   alias,
   bigint,
@@ -89,6 +104,37 @@ const paystackConfigProblems: string[] = [];
   }
 }
 
+// A4 money env, mirroring src/config/env.ts defaults/guards.
+const PUBLIC_UI_URL = Deno.env.get("PUBLIC_UI_URL")?.trim() ||
+  "http://localhost:3000";
+// Explicit environment assertion (A4 review M4): production
+// requires https UI URL + live Paystack key; staging requires a
+// test key when payments are configured. Default staging so a
+// missing secret can never silently behave as production.
+const EDGE_ENV = Deno.env.get("EDGE_ENV")?.trim() || "staging";
+function rateLimitEnv(name: string, fallback: number): number {
+  const raw = Deno.env.get(name)?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= 100_000 ? value : -1;
+}
+const CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR = rateLimitEnv(
+  "CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR",
+  10,
+);
+const CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR = rateLimitEnv(
+  "CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR",
+  5,
+);
+// Receipt channels send only when fully configured (lib/receipts.ts);
+// absent = logged skipped, never fake-sent.
+const ARKESEL_API_KEY = Deno.env.get("ARKESEL_API_KEY")?.trim() || undefined;
+const ARKESEL_SENDER_ID = Deno.env.get("ARKESEL_SENDER_ID")?.trim() ||
+  undefined;
+const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY")?.trim() || undefined;
+const RECEIPT_FROM_EMAIL = Deno.env.get("RECEIPT_FROM_EMAIL")?.trim() ||
+  Deno.env.get("RESEND_FROM_EMAIL")?.trim() || undefined;
+
 // Field names only, never values, in logs and error responses.
 const configProblems: string[] = [];
 if (!DATABASE_URL) {
@@ -116,6 +162,37 @@ if (!UI_PROXY_SECRET) {
   configProblems.push("UI_PROXY_SECRET: must be at least 32 characters");
 }
 configProblems.push(...paystackConfigProblems);
+try {
+  const publicUi = new URL(PUBLIC_UI_URL);
+  if (EDGE_ENV === "production" && publicUi.protocol !== "https:") {
+    configProblems.push("PUBLIC_UI_URL: must be an https URL in production");
+  }
+} catch {
+  configProblems.push("PUBLIC_UI_URL: must be a valid URL");
+}
+if (EDGE_ENV !== "staging" && EDGE_ENV !== "production") {
+  configProblems.push("EDGE_ENV: must be staging or production");
+}
+if (EDGE_ENV === "production") {
+  if (!PAYSTACK_SECRET_KEY?.startsWith("sk_live_")) {
+    configProblems.push(
+      "PAYSTACK_SECRET_KEY: production requires a live secret key",
+    );
+  }
+} else if (PAYSTACK_SECRET_KEY?.startsWith("sk_live_")) {
+  // Already covered by ALLOW_LIVE_PAYSTACK guard above; staging
+  // with an explicit allow is a deliberate, visible choice.
+}
+if (CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR < 0) {
+  configProblems.push(
+    "CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR: must be an integer 1..100000",
+  );
+}
+if (CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR < 0) {
+  configProblems.push(
+    "CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR: must be an integer 1..100000",
+  );
+}
 
 // ------------------------------------------------------------- schema
 // Table definitions for the A2+A3 routes. Column names/types
@@ -168,8 +245,10 @@ const campaigns = pgTable("campaigns", {
   targetPesewas: bigint("target_pesewas", { mode: "number" }).notNull(),
   status: text("status").notNull(),
   deadline: timestamp("deadline", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
+    .defaultNow(),
 });
 
 const contributions = pgTable("contributions", {
@@ -177,6 +256,7 @@ const contributions = pgTable("contributions", {
   campaignId: uuid("campaign_id").notNull(),
   userId: uuid("user_id"),
   reference: text("reference").notNull(),
+  idempotencyKey: text("idempotency_key").notNull(),
   contributorName: text("contributor_name").notNull(),
   contributorPhone: text("contributor_phone").notNull(),
   contributorEmail: text("contributor_email"),
@@ -184,16 +264,81 @@ const contributions = pgTable("contributions", {
   message: text("message"),
   amountPesewas: bigint("amount_pesewas", { mode: "number" }).notNull(),
   chargedPesewas: bigint("charged_pesewas", { mode: "number" }).notNull(),
+  currency: text("currency").notNull().default("GHS"),
   status: text("status").notNull(),
   paidAt: timestamp("paid_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
+    .defaultNow(),
 });
 
 const paymentTransactions = pgTable("payment_transactions", {
   id: uuid("id").primaryKey().defaultRandom(),
   contributionId: uuid("contribution_id").notNull(),
+  provider: text("provider").notNull().default("paystack"),
+  providerReference: text("provider_reference").notNull(),
+  channel: text("channel"),
+  authorizationUrl: text("authorization_url"),
+  status: text("status").notNull(),
+  chargedPesewas: bigint("charged_pesewas", { mode: "number" }).notNull(),
   providerFeePesewas: bigint("provider_fee_pesewas", { mode: "number" }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  netPesewas: bigint("net_pesewas", { mode: "number" }),
+  currency: text("currency").notNull().default("GHS"),
+  rawResponse: jsonb("raw_response"),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+});
+
+// A4 money tables. entry_type/status are enums in Postgres; text
+// here compares/inserts the same values (DB enforces the enum).
+const ledgerEntries = pgTable("ledger_entries", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  campaignId: uuid("campaign_id").notNull(),
+  contributionId: uuid("contribution_id"),
+  entryType: text("entry_type").notNull(),
+  amountPesewas: bigint("amount_pesewas", { mode: "number" }).notNull(),
+  currency: text("currency").notNull().default("GHS"),
+  metadata: jsonb("metadata"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+});
+
+const webhookEvents = pgTable("webhook_events", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  provider: text("provider").notNull().default("paystack"),
+  eventId: text("event_id"),
+  eventType: text("event_type").notNull(),
+  providerReference: text("provider_reference"),
+  payloadHash: text("payload_hash"),
+  payload: jsonb("payload").notNull(),
+  signatureValid: boolean("signature_valid"),
+  processedAt: timestamp("processed_at", { withTimezone: true }),
+  processingError: text("processing_error"),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+});
+
+const disputes = pgTable("disputes", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  provider: text("provider").notNull().default("paystack"),
+  providerDisputeId: text("provider_dispute_id"),
+  transactionReference: text("transaction_reference"),
+  contributionId: uuid("contribution_id"),
+  amountPesewas: bigint("amount_pesewas", { mode: "number" }),
+  currency: text("currency").notNull().default("GHS"),
+  reason: text("reason"),
+  status: text("status").notNull(),
+  resolution: text("resolution"),
+  raw: jsonb("raw"),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
+    .defaultNow(),
 });
 
 const refunds = pgTable("refunds", {
@@ -215,8 +360,10 @@ const refunds = pgTable("refunds", {
   rejectedByAdminId: uuid("rejected_by_admin_id"),
   decidedAt: timestamp("decided_at", { withTimezone: true }),
   completedAt: timestamp("completed_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull()
+    .defaultNow(),
 });
 
 const platformSettings = pgTable("platform_settings", {
@@ -356,12 +503,29 @@ async function countAttempt(
   `);
   const row = (rows as unknown as Array<{ count: number }>)[0];
   // Opportunistic prune so per-IP keys cannot grow the table
-  // forever; indexed on window_start, one cheap delete per attempt.
-  await getDb().execute(sql`
-    delete from rate_limit_windows
-    where window_start <= now() - interval '1 day'
-  `).catch(() => {});
+  // forever. Probabilistic (A4 review M3): a DELETE on every
+  // attempt amplifies unauthenticated floods into DB writes.
+  if (Math.random() < 0.01) {
+    await getDb().execute(sql`
+      delete from rate_limit_windows
+      where window_start <= now() - interval '1 day'
+    `).catch(() => {});
+  }
   return row?.count ?? 1;
+}
+
+/** Current attempt count without incrementing (0 when expired). */
+async function attemptCount(
+  key: string,
+  windowSeconds: number,
+): Promise<number> {
+  const rows = await getDb().execute(sql`
+    select count from rate_limit_windows
+    where key = ${key}
+      and window_start > now() - make_interval(secs => ${windowSeconds})
+  `);
+  const row = (rows as unknown as Array<{ count: number }>)[0];
+  return row?.count ?? 0;
 }
 
 /** Current failure count without incrementing (0 when expired). */
@@ -435,17 +599,25 @@ async function secretMatches(presented: string | null): Promise<boolean> {
   return diff === 0;
 }
 
-async function resolveClientIp(req: Request): Promise<string> {
-  if (await secretMatches(req.headers.get("x-sl-ui-secret"))) {
-    const claimed = req.headers.get("x-sl-client-ip")?.trim().toLowerCase();
-    if (claimed && isIp(claimed)) return claimed;
-  }
+/** Platform IP only, never the trusted-UI claimed IP. Webhook
+ * rate limiting/audit use this (A4 review M3): Fastify keys the
+ * webhook limit on request.ip, so the UI secret cannot rotate
+ * webhook buckets or forge webhook audit IPs. */
+function resolvePlatformIp(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) {
     const first = forwarded.split(",")[0]?.trim().toLowerCase();
     if (first && isIp(first)) return first;
   }
   return "unknown";
+}
+
+async function resolveClientIp(req: Request): Promise<string> {
+  if (await secretMatches(req.headers.get("x-sl-ui-secret"))) {
+    const claimed = req.headers.get("x-sl-client-ip")?.trim().toLowerCase();
+    if (claimed && isIp(claimed)) return claimed;
+  }
+  return resolvePlatformIp(req);
 }
 
 // --------------------------------------------------------------- auth
@@ -1133,13 +1305,40 @@ function refundToResponse(row: any) {
 // { configured: false } report Fastify returns. Provider messages
 // are never propagated; failures become the generic 500, as in
 // Fastify's error handler for PaystackError.
-class PaystackError extends Error {}
+class PaystackError extends Error {
+  readonly status?: number;
+  readonly retryable: boolean;
+  constructor(
+    message: string,
+    options?: { status?: number; retryable?: boolean },
+  ) {
+    super(message);
+    this.name = "PaystackError";
+    this.status = options?.status;
+    this.retryable = options?.retryable ?? false;
+  }
+}
 
-async function paystackFetch(path: string): Promise<unknown> {
+function isRetryablePaystackStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 404;
+}
+
+// lib/paystack.ts paystackFetch: secret only as Authorization to
+// the pinned base, provider messages never propagated, network /
+// timeout / 5xx / 429 / 404 are retryable (404: a just-created
+// transaction may not be visible to verify yet).
+async function paystackFetch(
+  path: string,
+  init: { method?: string; body?: string } = {},
+): Promise<unknown> {
+  if (!PAYSTACK_SECRET_KEY) {
+    throw new PaystackError("PAYSTACK_SECRET_KEY is not configured");
+  }
   let response: Response;
   try {
     response = await fetch(`${PAYSTACK_API_BASE_URL}${path}`, {
-      method: "GET",
+      method: init.method ?? "GET",
+      body: init.body,
       headers: {
         Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
         "Content-Type": "application/json",
@@ -1148,19 +1347,28 @@ async function paystackFetch(path: string): Promise<unknown> {
       redirect: "error",
     });
   } catch {
-    throw new PaystackError("Paystack request failed (network or timeout)");
+    throw new PaystackError("Paystack request failed (network or timeout)", {
+      retryable: true,
+    });
   }
   let body: unknown;
   try {
     body = await response.json();
   } catch {
-    throw new PaystackError("Paystack returned a non-JSON response");
+    throw new PaystackError("Paystack returned a non-JSON response", {
+      status: response.status,
+      retryable: isRetryablePaystackStatus(response.status),
+    });
   }
   const ok = response.ok && typeof body === "object" && body !== null &&
     (body as { status?: unknown }).status === true;
   if (!ok) {
     throw new PaystackError(
       `Paystack request rejected (HTTP ${response.status})`,
+      {
+        status: response.status,
+        retryable: isRetryablePaystackStatus(response.status),
+      },
     );
   }
   return body;
@@ -1998,6 +2206,2410 @@ async function handleRead(
   return undefined;
 }
 
+// ---------------------------------------------------------- A4 money
+// Money writes ported 1:1 from src/routes/contributions.ts,
+// src/routes/webhooks.ts, src/routes/refunds.ts and
+// src/lib/{money,paystack,credit,refunds,receipts,audit}.ts.
+// Fastify stays source of truth until A6 cutover; any behavior
+// difference here is a bug. Rate limits are DB-backed (A2 review)
+// with Fastify's numbers: contribute 10/hr/IP + 5/hr/phone
+// (env-tunable), webhook 300/min/IP.
+
+const conflict = (code: string, message: string) =>
+  new ApiError(409, code, message);
+const badGateway = (code: string, message: string) =>
+  new ApiError(502, code, message);
+const serviceUnavailable = (code: string, message: string) =>
+  new ApiError(503, code, message);
+
+// lib/audit.ts: best-effort, never fails the request it describes.
+async function writeAudit(entry: {
+  adminId: string | null;
+  action: string;
+  entityType: string;
+  entityId?: string;
+  metadata?: Record<string, unknown>;
+  ipAddress: string;
+}): Promise<boolean> {
+  try {
+    await getDb().insert(auditLog).values({
+      adminId: entry.adminId,
+      action: entry.action,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      metadata: entry.metadata,
+      ipAddress: entry.ipAddress,
+    });
+  } catch (error) {
+    logError(error, `audit log write failed ${entry.action}`);
+    return false;
+  }
+  return true;
+}
+
+// lib/auth.ts resolveOptionalUserId: valid active role-"user"
+// token links the contribution; anything else is guest. Never
+// throws: an account is an upgrade, not a wall in front of paying.
+async function resolveOptionalUserId(req: Request): Promise<string | null> {
+  const header = req.headers.get("authorization") ?? "";
+  if (!/^Bearer\s+/i.test(header)) return null;
+  const token = header.replace(/^Bearer\s+/i, "").trim();
+  if (!token) return null;
+  let payload: TokenPayload;
+  try {
+    const verified = await jwtVerify(token, jwtKey, {
+      algorithms: ["HS256"],
+      requiredClaims: ["exp"],
+    });
+    payload = verified.payload as TokenPayload;
+  } catch {
+    return null;
+  }
+  if (
+    payload.role !== "user" || typeof payload.sub !== "string" ||
+    !UUID_RE.test(payload.sub)
+  ) {
+    return null;
+  }
+  const tv = payload.tv ?? 0;
+  if (typeof tv !== "number" || !Number.isInteger(tv)) return null;
+  try {
+    const [user] = await getDb()
+      .select({
+        id: users.id,
+        isActive: users.isActive,
+        tokenVersion: users.tokenVersion,
+      })
+      .from(users)
+      .where(eq(users.id, payload.sub))
+      .limit(1);
+    return user && user.isActive && tv === user.tokenVersion ? user.id : null;
+  } catch {
+    return null;
+  }
+}
+
+// lib/money.ts: integer pesewas, contributor covers the 1.95% fee,
+// charge = ceil(amount / 0.9805) in integer arithmetic.
+function grossUpPesewas(amountPesewas: number): number {
+  const numerator = BigInt(amountPesewas) * 10_000n;
+  const denominator = 9_805n;
+  return Number((numerator + denominator - 1n) / denominator);
+}
+
+function formatGhs(amountPesewas: number): string {
+  const sign = amountPesewas < 0 ? "-" : "";
+  const abs = Math.abs(amountPesewas);
+  const cedis = Math.floor(abs / 100);
+  const pesewas = abs % 100;
+  return `${sign}GHS ${cedis}.${String(pesewas).padStart(2, "0")}`;
+}
+
+// lib/receipts.ts: Arkesel SMS + Resend email, each only when
+// fully configured; never throws, logs reference + channel only.
+interface ReceiptInput {
+  reference: string;
+  amountPesewas: number;
+  campaignTitle: string;
+  contributorName: string;
+  contributorPhone: string;
+  contributorEmail: string | null;
+  paidAt?: Date;
+}
+
+function formatReceiptDate(date: Date): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Accra",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  }).format(date);
+}
+
+function buildSmsReceipt(input: ReceiptInput): string {
+  const date = formatReceiptDate(input.paidAt ?? new Date());
+  return `Star Legends: your contribution of ${
+    formatGhs(input.amountPesewas)
+  } ` +
+    `to "${input.campaignTitle}" was received on ${date}. ` +
+    `Ref: ${input.reference}. Thank you.`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildEmailReceipt(input: ReceiptInput) {
+  const date = formatReceiptDate(input.paidAt ?? new Date());
+  const amount = formatGhs(input.amountPesewas);
+  return {
+    subject: `Contribution received: ${input.campaignTitle}`,
+    text: `Hello ${input.contributorName},\n\n` +
+      `Your contribution of ${amount} to "${input.campaignTitle}" ` +
+      `was received on ${date}.\n` +
+      `Reference: ${input.reference}\n\n` +
+      `Thank you for supporting this cause.\nStar Legends`,
+    html: `<p>Hello ${escapeHtml(input.contributorName)},</p>` +
+      `<p>Your contribution of <strong>${escapeHtml(amount)}</strong> to ` +
+      `&quot;${escapeHtml(input.campaignTitle)}&quot; was received on ` +
+      `${escapeHtml(date)}.</p>` +
+      `<p>Reference: ${escapeHtml(input.reference)}</p>` +
+      `<p>Thank you for supporting this cause.<br>Star Legends</p>`,
+  };
+}
+
+async function sendReceipts(input: ReceiptInput): Promise<void> {
+  const jobs: Array<{ channel: string; run: () => Promise<void> }> = [];
+  if (ARKESEL_API_KEY && ARKESEL_SENDER_ID) {
+    jobs.push({
+      channel: "sms",
+      run: async () => {
+        const response = await fetch(
+          "https://sms.arkesel.com/api/v2/sms/send",
+          {
+            method: "POST",
+            headers: {
+              "api-key": ARKESEL_API_KEY,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              sender: ARKESEL_SENDER_ID,
+              message: buildSmsReceipt(input),
+              recipients: [input.contributorPhone],
+            }),
+            signal: AbortSignal.timeout(5_000),
+            redirect: "error",
+          },
+        );
+        if (!response.ok) {
+          throw new Error(`Arkesel SMS rejected (HTTP ${response.status})`);
+        }
+      },
+    });
+  } else {
+    console.log(JSON.stringify({
+      level: "info",
+      context: "receipt skipped, not configured",
+      reference: input.reference,
+      channel: "sms",
+    }));
+  }
+  if (RESEND_API_KEY && RECEIPT_FROM_EMAIL && input.contributorEmail) {
+    jobs.push({
+      channel: "email",
+      run: async () => {
+        const email = buildEmailReceipt(input);
+        const response = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${RESEND_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: RECEIPT_FROM_EMAIL,
+            to: [input.contributorEmail],
+            subject: email.subject,
+            text: email.text,
+            html: email.html,
+          }),
+          signal: AbortSignal.timeout(5_000),
+          redirect: "error",
+        });
+        if (!response.ok) {
+          throw new Error(`Resend email rejected (HTTP ${response.status})`);
+        }
+      },
+    });
+  } else {
+    console.log(JSON.stringify({
+      level: "info",
+      context: "receipt skipped, not configured",
+      reference: input.reference,
+      channel: "email",
+    }));
+  }
+  const results = await Promise.allSettled(jobs.map((job) => job.run()));
+  results.forEach((result, index) => {
+    const channel = jobs[index]?.channel;
+    if (result.status === "fulfilled") {
+      console.log(JSON.stringify({
+        level: "info",
+        context: "receipt sent",
+        reference: input.reference,
+        channel,
+      }));
+    } else {
+      console.error(JSON.stringify({
+        level: "error",
+        context: "receipt failed (payment success is unaffected)",
+        reference: input.reference,
+        channel,
+        message: scrubLogText(
+          result.reason instanceof Error
+            ? result.reason.message
+            : "unknown receipt error",
+        ),
+      }));
+    }
+  });
+}
+
+// lib/paystack.ts initialize/verify/refund calls.
+async function initializeTransaction(input: {
+  email: string;
+  amountPesewas: number;
+  reference: string;
+  callbackUrl: string;
+  metadata: { campaignId: string; contributionId: string };
+}): Promise<{ authorizationUrl: string; accessCode: string | null }> {
+  const body = (await paystackFetch("/transaction/initialize", {
+    method: "POST",
+    body: JSON.stringify({
+      email: input.email,
+      amount: input.amountPesewas,
+      reference: input.reference,
+      currency: "GHS",
+      callback_url: input.callbackUrl,
+      channels: ["mobile_money", "card"],
+      metadata: input.metadata,
+    }),
+  })) as { data?: Record<string, unknown> };
+  const data = body.data ?? {};
+  const authorizationUrl = data.authorization_url;
+  const reference = data.reference;
+  if (typeof authorizationUrl !== "string" || authorizationUrl.length === 0) {
+    throw new PaystackError(
+      "Paystack initialize returned no authorization_url",
+      { retryable: true },
+    );
+  }
+  if (typeof reference !== "string" || reference !== input.reference) {
+    throw new PaystackError(
+      "Paystack initialize returned a mismatched reference",
+      { retryable: true },
+    );
+  }
+  return {
+    authorizationUrl,
+    accessCode: typeof data.access_code === "string" ? data.access_code : null,
+  };
+}
+
+interface VerifyResult {
+  status: string;
+  amountPesewas: number;
+  currency: string;
+  reference: string;
+  feesPesewas: number | null;
+  channel: string | null;
+  paidAt: string | null;
+  gatewayResponse: string | null;
+}
+
+async function verifyTransaction(reference: string): Promise<VerifyResult> {
+  const body = (await paystackFetch(
+    `/transaction/verify/${encodeURIComponent(reference)}`,
+  )) as { data?: Record<string, unknown> };
+  const data = body.data ?? {};
+  const amount = data.amount;
+  const fees = data.fees;
+  return {
+    status: typeof data.status === "string" ? data.status : "",
+    amountPesewas: typeof amount === "number" && Number.isSafeInteger(amount)
+      ? amount
+      : -1,
+    currency: typeof data.currency === "string" ? data.currency : "",
+    reference: typeof data.reference === "string" ? data.reference : "",
+    feesPesewas:
+      typeof fees === "number" && Number.isSafeInteger(fees) && fees >= 0
+        ? fees
+        : null,
+    channel: typeof data.channel === "string" ? data.channel : null,
+    paidAt: typeof data.paid_at === "string" ? data.paid_at : null,
+    gatewayResponse: typeof data.gateway_response === "string"
+      ? data.gateway_response
+      : null,
+  };
+}
+
+// x-paystack-signature: HMAC-SHA512 hex of the RAW body, keyed
+// with the secret. Constant-time compare on decoded bytes.
+async function verifyWebhookSignature(
+  rawBody: Uint8Array,
+  signatureHeader: string | null,
+): Promise<boolean> {
+  if (!PAYSTACK_SECRET_KEY) return false;
+  if (!signatureHeader) return false;
+  const signature = signatureHeader.trim().toLowerCase();
+  if (!/^[0-9a-f]{128}$/.test(signature)) return false;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(PAYSTACK_SECRET_KEY),
+    { name: "HMAC", hash: "SHA-512" },
+    false,
+    ["sign"],
+  );
+  const expected = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, rawBody as BufferSource),
+  );
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    const provided = parseInt(signature.slice(i * 2, i * 2 + 2), 16);
+    diff |= provided ^ expected[i];
+  }
+  return diff === 0;
+}
+
+async function createRefund(input: {
+  reference: string;
+  refundReference: string;
+  amountPesewas: number;
+}) {
+  const body = (await paystackFetch("/refund", {
+    method: "POST",
+    body: JSON.stringify({
+      transaction: input.reference,
+      amount: input.amountPesewas,
+      reference: input.refundReference,
+    }),
+  })) as { data?: Record<string, unknown> };
+  return parsePaystackRefund(body.data ?? {});
+}
+
+async function fetchRefund(idOrReference: string) {
+  const body = (await paystackFetch(
+    `/refund/${encodeURIComponent(idOrReference)}`,
+  )) as { data?: Record<string, unknown> };
+  return parsePaystackRefund(body.data ?? {});
+}
+
+// lib/credit.ts: the ONE credit path. Verification must agree on
+// status/amount/currency/reference/sane fee or nothing is marked
+// paid; contribution + payment tx + ledger (+ webhook bookkeeping)
+// move in ONE transaction behind an atomic status guard, so
+// duplicates/concurrent deliveries credit exactly once. Late
+// success honoured from failed/abandoned; refunded never
+// re-credited. Receipts after commit, failure never rolls back.
+async function creditVerifiedContribution(input: {
+  // deno-lint-ignore no-explicit-any
+  contribution: any;
+  verified: VerifyResult | null;
+  source: "webhook" | "sweeper";
+  webhookEventId?: string;
+  ipAddress?: string;
+}): Promise<{ transitioned: boolean; mismatch: string | null }> {
+  const { contribution, verified } = input;
+  const reference = contribution.reference;
+  const chargedPesewas = Number(contribution.chargedPesewas);
+
+  const mismatch = verified === null
+    ? "verify_rejected"
+    : verified.status !== "success"
+    ? `status_${verified.status || "missing"}`
+    : verified.amountPesewas !== chargedPesewas
+    ? "amount_mismatch"
+    : verified.currency !== "GHS"
+    ? "currency_mismatch"
+    : verified.reference !== reference
+    ? "reference_mismatch"
+    : verified.feesPesewas === null || verified.feesPesewas >= chargedPesewas
+    ? "invalid_fees"
+    : null;
+
+  if (mismatch || !verified || verified.feesPesewas === null) {
+    console.warn(JSON.stringify({
+      level: "warn",
+      context: "paystack verify mismatch, contribution not marked paid",
+      reference,
+      reason: mismatch ?? "invalid_fees",
+      source: input.source,
+    }));
+    await getDb().insert(auditLog).values({
+      adminId: null,
+      action: "payment.verify_mismatch",
+      entityType: "contribution",
+      entityId: contribution.id,
+      metadata: {
+        reference,
+        reason: mismatch ?? "invalid_fees",
+        source: input.source,
+        expectedChargedPesewas: chargedPesewas,
+        verifiedAmountPesewas: verified?.amountPesewas ?? null,
+        verifiedCurrency: verified?.currency ?? null,
+        verifiedStatus: verified?.status ?? null,
+      },
+      ipAddress: input.ipAddress ?? null,
+    });
+    if (input.webhookEventId) {
+      await getDb()
+        .update(webhookEvents)
+        .set({
+          processedAt: new Date(),
+          processingError: `mismatch: ${mismatch ?? "invalid_fees"}`,
+        })
+        .where(eq(webhookEvents.id, input.webhookEventId));
+    }
+    return { transitioned: false, mismatch: mismatch ?? "invalid_fees" };
+  }
+
+  const feePesewas = verified.feesPesewas;
+  const netPesewas = chargedPesewas - feePesewas;
+  const amountPesewas = Number(contribution.amountPesewas);
+  const feeDrift = Math.abs(netPesewas - amountPesewas) > 1;
+  const parsedPaidAt = verified.paidAt ? new Date(verified.paidAt) : new Date();
+  const paidAt = Number.isNaN(parsedPaidAt.getTime())
+    ? new Date()
+    : parsedPaidAt;
+
+  const transitioned = await getDb().transaction(async (tx) => {
+    const [updated] = await tx
+      .update(contributions)
+      .set({ status: "success", paidAt, updatedAt: new Date() })
+      .where(
+        and(
+          eq(contributions.id, contribution.id),
+          inArray(contributions.status, [
+            "initiated",
+            "pending",
+            "failed",
+            "abandoned",
+          ]),
+        ),
+      )
+      .returning({ id: contributions.id });
+
+    if (input.webhookEventId) {
+      await tx
+        .update(webhookEvents)
+        .set({ processedAt: new Date(), processingError: null })
+        .where(eq(webhookEvents.id, input.webhookEventId));
+    }
+
+    if (!updated) return false;
+
+    await tx
+      .update(paymentTransactions)
+      .set({
+        status: "success",
+        channel: verified.channel,
+        providerFeePesewas: feePesewas,
+        netPesewas,
+        rawResponse: {
+          status: verified.status,
+          amount: verified.amountPesewas,
+          currency: verified.currency,
+          fees: feePesewas,
+          channel: verified.channel,
+          paid_at: verified.paidAt,
+          gateway_response: verified.gatewayResponse,
+          source: input.source,
+        },
+        verifiedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(paymentTransactions.contributionId, contribution.id));
+
+    const entries: Array<{
+      campaignId: string;
+      contributionId: string;
+      entryType: string;
+      amountPesewas: number;
+      currency: string;
+      metadata: Record<string, unknown>;
+    }> = [
+      {
+        campaignId: contribution.campaignId,
+        contributionId: contribution.id,
+        entryType: "gross",
+        amountPesewas: chargedPesewas,
+        currency: "GHS",
+        metadata: { reference, source: input.source },
+      },
+    ];
+    if (feePesewas > 0) {
+      entries.push({
+        campaignId: contribution.campaignId,
+        contributionId: contribution.id,
+        entryType: "provider_fee",
+        amountPesewas: -feePesewas,
+        currency: "GHS",
+        metadata: { reference, source: input.source },
+      });
+    }
+    entries.push({
+      campaignId: contribution.campaignId,
+      contributionId: contribution.id,
+      entryType: "net",
+      amountPesewas: netPesewas,
+      currency: "GHS",
+      metadata: { reference, source: input.source },
+    });
+    await tx
+      .insert(ledgerEntries)
+      .values(entries)
+      .onConflictDoNothing({
+        target: [ledgerEntries.contributionId, ledgerEntries.entryType],
+      });
+
+    if (feeDrift) {
+      await tx.insert(auditLog).values({
+        adminId: null,
+        action: "payment.fee_drift",
+        entityType: "contribution",
+        entityId: contribution.id,
+        metadata: {
+          reference,
+          amountPesewas,
+          chargedPesewas,
+          feePesewas,
+          netPesewas,
+          driftPesewas: netPesewas - amountPesewas,
+          source: input.source,
+        },
+        ipAddress: input.ipAddress ?? null,
+      });
+    }
+
+    return true;
+  });
+
+  if (transitioned) {
+    const [campaign] = await getDb()
+      .select({ title: campaigns.title })
+      .from(campaigns)
+      .where(eq(campaigns.id, contribution.campaignId))
+      .limit(1);
+    await sendReceipts({
+      reference,
+      amountPesewas,
+      campaignTitle: campaign?.title ?? "Star Legends",
+      contributorName: contribution.contributorName,
+      contributorPhone: contribution.contributorPhone,
+      contributorEmail: contribution.contributorEmail,
+      paidAt,
+    });
+  }
+
+  return { transitioned, mismatch: null };
+}
+
+async function markContributionTerminal(input: {
+  contributionId: string;
+  status: "failed" | "abandoned";
+  webhookEventId?: string;
+}): Promise<boolean> {
+  return await getDb().transaction(async (tx) => {
+    const [updated] = await tx
+      .update(contributions)
+      .set({ status: input.status, updatedAt: new Date() })
+      .where(
+        and(
+          eq(contributions.id, input.contributionId),
+          inArray(contributions.status, ["initiated", "pending"]),
+        ),
+      )
+      .returning({ id: contributions.id });
+    await tx
+      .update(paymentTransactions)
+      .set({ status: input.status, updatedAt: new Date() })
+      .where(
+        and(
+          eq(paymentTransactions.contributionId, input.contributionId),
+          inArray(paymentTransactions.status, ["initiated", "pending"]),
+        ),
+      );
+    if (input.webhookEventId) {
+      await tx
+        .update(webhookEvents)
+        .set({ processedAt: new Date(), processingError: null })
+        .where(eq(webhookEvents.id, input.webhookEventId));
+    }
+    return updated !== undefined;
+  });
+}
+
+// lib/refunds.ts write paths. Maker-checker, claim before provider
+// call, finalize only on matched processed confirmation, full
+// charge back, platform absorbs the fee. See Fastify lib header
+// for the ledger accounting note; ported unchanged.
+
+function generateRefundReference(): string {
+  return `sl_refund_${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+async function getRefundResponse(refundId: string) {
+  const rows = await refundSelect().where(eq(refunds.id, refundId)).limit(1);
+  return rows[0] ? refundToResponse(rows[0]) : undefined;
+}
+
+function refundIdentityMatches(
+  // deno-lint-ignore no-explicit-any
+  refund: any,
+  providerRefundId: string | null,
+  providerRefundReference: string | null,
+): boolean {
+  if (
+    providerRefundId &&
+    refund.providerRefundId &&
+    providerRefundId !== refund.providerRefundId
+  ) {
+    return false;
+  }
+  if (providerRefundId && providerRefundId === refund.providerRefundId) {
+    return true;
+  }
+  if (!providerRefundReference) return false;
+  return providerRefundReference === refund.providerReference ||
+    providerRefundReference === refund.providerRefundReference;
+}
+
+async function insertRefundAudit(entry: {
+  adminId: string | null;
+  action: string;
+  refundId: string;
+  metadata: Record<string, unknown>;
+  ipAddress?: string;
+}): Promise<void> {
+  await getDb().insert(auditLog).values({
+    adminId: entry.adminId,
+    action: entry.action,
+    entityType: "refund",
+    entityId: entry.refundId,
+    metadata: entry.metadata,
+    ipAddress: entry.ipAddress ?? null,
+  });
+}
+
+async function recordRefundQueued(input: {
+  refundId: string;
+  providerRefundId: string | null;
+  providerRefundReference: string | null;
+  providerStatus: string;
+  feeKeptPesewas: number | null;
+  actorAdminId: string | null;
+  ipAddress?: string;
+}): Promise<boolean> {
+  const [updated] = await getDb()
+    .update(refunds)
+    .set({
+      providerRefundId: input.providerRefundId ?? undefined,
+      providerRefundReference: input.providerRefundReference ?? undefined,
+      providerStatus: input.providerStatus || "pending",
+      feeKeptPesewas: input.feeKeptPesewas ?? undefined,
+      failureReason: null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(eq(refunds.id, input.refundId), eq(refunds.status, "processing")),
+    )
+    .returning({ id: refunds.id });
+  if (!updated) return false;
+  await insertRefundAudit({
+    adminId: input.actorAdminId,
+    action: "refund.queued",
+    refundId: input.refundId,
+    metadata: {
+      providerRefundId: input.providerRefundId,
+      providerStatus: input.providerStatus || "pending",
+    },
+    ipAddress: input.ipAddress,
+  });
+  return true;
+}
+
+async function recordRefundProviderStatus(input: {
+  refundId: string;
+  providerRefundId: string | null;
+  providerRefundReference: string | null;
+  providerStatus: string;
+  source: "webhook" | "sweeper";
+  ipAddress?: string;
+}): Promise<boolean> {
+  const [updated] = await getDb()
+    .update(refunds)
+    .set({
+      providerRefundId: input.providerRefundId ?? undefined,
+      providerRefundReference: input.providerRefundReference ?? undefined,
+      providerStatus: input.providerStatus,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(eq(refunds.id, input.refundId), eq(refunds.status, "processing")),
+    )
+    .returning({ id: refunds.id });
+  if (!updated) return false;
+  await insertRefundAudit({
+    adminId: null,
+    action: "refund.provider_status",
+    refundId: input.refundId,
+    metadata: {
+      providerRefundId: input.providerRefundId,
+      providerStatus: input.providerStatus,
+      source: input.source,
+    },
+    ipAddress: input.ipAddress,
+  });
+  return true;
+}
+
+async function markRefundFailed(input: {
+  refundId: string;
+  failureReason: string;
+  providerRefundId?: string | null;
+  providerRefundReference?: string | null;
+  providerStatus?: string | null;
+  actorAdminId: string | null;
+  ipAddress?: string;
+  source: "approve" | "webhook" | "sweeper" | "provider_fetch";
+  metadata?: Record<string, unknown>;
+}): Promise<boolean> {
+  const [updated] = await getDb()
+    .update(refunds)
+    .set({
+      status: "failed",
+      failureReason: input.failureReason,
+      providerRefundId: input.providerRefundId ?? undefined,
+      providerRefundReference: input.providerRefundReference ?? undefined,
+      providerStatus: input.providerStatus ?? undefined,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(eq(refunds.id, input.refundId), eq(refunds.status, "processing")),
+    )
+    .returning({ id: refunds.id });
+  if (!updated) return false;
+  await insertRefundAudit({
+    adminId: input.actorAdminId,
+    action: "refund.failed",
+    refundId: input.refundId,
+    metadata: {
+      failureReason: input.failureReason,
+      providerRefundId: input.providerRefundId ?? null,
+      source: input.source,
+      ...(input.metadata ?? {}),
+    },
+    ipAddress: input.ipAddress,
+  });
+  return true;
+}
+
+async function finalizeRefundProcessed(input: {
+  refundId: string;
+  providerRefundId: string | null;
+  providerRefundReference: string | null;
+  amountPesewas: number | null;
+  actorAdminId: string | null;
+  ipAddress?: string;
+  source: "webhook" | "sweeper" | "provider_fetch";
+}): Promise<{ finalized: boolean }> {
+  return await getDb().transaction(async (tx) => {
+    const [refund] = await tx
+      .select()
+      .from(refunds)
+      .where(eq(refunds.id, input.refundId))
+      .limit(1);
+    if (!refund || refund.status !== "processing") {
+      return { finalized: false };
+    }
+    if (
+      input.amountPesewas === null ||
+      input.amountPesewas !== Number(refund.amountPesewas)
+    ) {
+      return { finalized: false };
+    }
+    if (
+      !refundIdentityMatches(
+        refund,
+        input.providerRefundId,
+        input.providerRefundReference,
+      )
+    ) {
+      return { finalized: false };
+    }
+
+    const [contribution] = await tx
+      .select()
+      .from(contributions)
+      .where(eq(contributions.id, refund.contributionId))
+      .limit(1);
+    if (!contribution) return { finalized: false };
+    // Never book a reversal against a contribution that was not
+    // credited (A4 review M1 related): only success (normal) or
+    // refunded (reversal may already exist; ledger unique index
+    // makes re-booking a no-op) may finalize.
+    if (
+      contribution.status !== "success" &&
+      contribution.status !== "refunded"
+    ) {
+      return { finalized: false };
+    }
+
+    const [paymentTx] = await tx
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.contributionId, contribution.id))
+      .orderBy(desc(paymentTransactions.createdAt))
+      .limit(1);
+
+    const chargedPesewas = Number(contribution.chargedPesewas);
+    const feePesewas = paymentTx?.providerFeePesewas === null ||
+        paymentTx?.providerFeePesewas === undefined
+      ? chargedPesewas - Number(contribution.amountPesewas)
+      : Number(paymentTx.providerFeePesewas);
+    const netPesewas =
+      paymentTx?.netPesewas === null || paymentTx?.netPesewas === undefined
+        ? chargedPesewas - feePesewas
+        : Number(paymentTx.netPesewas);
+
+    const [claimed] = await tx
+      .update(refunds)
+      .set({
+        status: "processed",
+        providerRefundId: input.providerRefundId ?? refund.providerRefundId,
+        providerRefundReference: input.providerRefundReference ??
+          refund.providerRefundReference,
+        providerStatus: "processed",
+        feeKeptPesewas: feePesewas,
+        failureReason: null,
+        decidedAt: refund.decidedAt ?? new Date(),
+        completedAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(refunds.id, refund.id), eq(refunds.status, "processing")))
+      .returning({ id: refunds.id });
+    if (!claimed) return { finalized: false };
+
+    await tx
+      .update(contributions)
+      .set({ status: "refunded", updatedAt: new Date() })
+      .where(
+        and(
+          eq(contributions.id, contribution.id),
+          eq(contributions.status, "success"),
+        ),
+      );
+    await tx
+      .update(paymentTransactions)
+      .set({ status: "refunded", updatedAt: new Date() })
+      .where(eq(paymentTransactions.contributionId, contribution.id));
+
+    const reversalEntries: Array<{
+      campaignId: string;
+      contributionId: string;
+      entryType: string;
+      amountPesewas: number;
+      currency: string;
+      metadata: Record<string, unknown>;
+    }> = [
+      {
+        campaignId: contribution.campaignId,
+        contributionId: contribution.id,
+        entryType: "refund",
+        amountPesewas: -chargedPesewas,
+        currency: "GHS",
+        metadata: {
+          reference: contribution.reference,
+          refundId: refund.id,
+          source: input.source,
+        },
+      },
+    ];
+    if (netPesewas > 0) {
+      reversalEntries.push({
+        campaignId: contribution.campaignId,
+        contributionId: contribution.id,
+        entryType: "net_reversal",
+        amountPesewas: -netPesewas,
+        currency: "GHS",
+        metadata: {
+          reference: contribution.reference,
+          refundId: refund.id,
+          feeKeptPesewas: feePesewas,
+          source: input.source,
+        },
+      });
+    }
+    await tx
+      .insert(ledgerEntries)
+      .values(reversalEntries)
+      .onConflictDoNothing({
+        target: [ledgerEntries.contributionId, ledgerEntries.entryType],
+      });
+
+    await tx.insert(auditLog).values({
+      adminId: input.actorAdminId,
+      action: "refund.processed",
+      entityType: "refund",
+      entityId: refund.id,
+      metadata: {
+        reference: contribution.reference,
+        amountPesewas: chargedPesewas,
+        feeKeptPesewas: feePesewas,
+        source: input.source,
+      },
+      ipAddress: input.ipAddress ?? null,
+    });
+
+    return { finalized: true };
+  });
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  // Drizzle wraps pg errors; the SQLSTATE lives on cause (spike).
+  let current: unknown = error;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current !== "object" || current === null) return false;
+    const record = current as Record<string, unknown>;
+    if (record.code === "23505") return true;
+    current = record.cause;
+  }
+  return false;
+}
+
+// routes/contributions.ts POST /campaigns/:slug/contributions.
+const MIN_AMOUNT_PESEWAS = 100;
+const MAX_AMOUNT_PESEWAS = 10_000_000;
+const STALE_INIT_MS = 15 * 60 * 1000;
+
+const ghanaPhone = z
+  .string()
+  .trim()
+  .transform((value) => value.replace(/[\s-]/g, ""))
+  .refine((value) => /^(\+233|233|0)\d{9}$/.test(value), {
+    message: "phone must be a valid Ghana phone number",
+  })
+  .transform((value) => `233${value.slice(-9)}`);
+
+const createContributionBody = z.object({
+  amountPesewas: z
+    .number()
+    .int("amountPesewas must be an integer number of pesewas")
+    .min(
+      MIN_AMOUNT_PESEWAS,
+      `amountPesewas must be at least ${MIN_AMOUNT_PESEWAS}`,
+    )
+    .max(
+      MAX_AMOUNT_PESEWAS,
+      `amountPesewas must be at most ${MAX_AMOUNT_PESEWAS}`,
+    ),
+  name: z.string().trim().min(1).max(100),
+  phone: ghanaPhone,
+  email: z.email().max(254).transform((value) => value.trim().toLowerCase()),
+  anonymous: z.boolean().default(false),
+  message: z.string().trim().max(500).optional(),
+});
+
+type CreateContributionInput = z.infer<typeof createContributionBody>;
+
+interface ContributionWithCheckout {
+  // deno-lint-ignore no-explicit-any
+  contribution: any;
+  authorizationUrl: string | null;
+}
+
+async function findByIdempotencyKey(
+  idempotencyKey: string,
+): Promise<ContributionWithCheckout | undefined> {
+  const rows = await getDb()
+    .select({
+      contribution: contributions,
+      authorizationUrl: paymentTransactions.authorizationUrl,
+    })
+    .from(contributions)
+    .leftJoin(
+      paymentTransactions,
+      eq(paymentTransactions.contributionId, contributions.id),
+    )
+    .where(eq(contributions.idempotencyKey, idempotencyKey))
+    .orderBy(desc(paymentTransactions.createdAt))
+    .limit(1);
+  return rows[0];
+}
+
+function creationResponse(row: ContributionWithCheckout) {
+  const amountPesewas = Number(row.contribution.amountPesewas);
+  const chargedPesewas = Number(row.contribution.chargedPesewas);
+  return {
+    reference: row.contribution.reference,
+    authorizationUrl: row.authorizationUrl,
+    amountPesewas,
+    chargedPesewas,
+    processingPesewas: chargedPesewas - amountPesewas,
+    linkedToAccount: row.contribution.userId !== null,
+  };
+}
+
+async function replayExisting(
+  idempotencyKey: string,
+  input: CreateContributionInput,
+  userId: string | null,
+): Promise<{ status: number; payload: unknown }> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const existing = await findByIdempotencyKey(idempotencyKey);
+    if (!existing) {
+      throw conflict(
+        "IDEMPOTENCY_IN_PROGRESS",
+        "A request with this Idempotency-Key is in progress, please retry",
+      );
+    }
+    const { contribution } = existing;
+    if (
+      Number(contribution.amountPesewas) !== input.amountPesewas ||
+      contribution.contributorEmail !== input.email ||
+      contribution.contributorPhone !== input.phone ||
+      contribution.isAnonymous !== input.anonymous
+    ) {
+      throw conflict(
+        "IDEMPOTENCY_KEY_CONFLICT",
+        "Idempotency-Key was already used with different contribution details",
+      );
+    }
+    if (contribution.userId !== null && contribution.userId !== userId) {
+      throw conflict(
+        "IDEMPOTENCY_KEY_CONFLICT",
+        "Idempotency-Key was already used with different contribution details",
+      );
+    }
+    if (existing.authorizationUrl) {
+      if (contribution.userId === null && userId !== null) {
+        const [linked] = await getDb()
+          .update(contributions)
+          .set({ userId, updatedAt: new Date() })
+          .where(
+            and(
+              eq(contributions.id, contribution.id),
+              isNull(contributions.userId),
+            ),
+          )
+          .returning();
+        if (linked) {
+          existing.contribution = linked;
+        } else {
+          const current = await findByIdempotencyKey(idempotencyKey);
+          if (!current || current.contribution.userId !== userId) {
+            throw conflict(
+              "IDEMPOTENCY_KEY_CONFLICT",
+              "Idempotency-Key was already used with different contribution details",
+            );
+          }
+          existing.contribution = current.contribution;
+        }
+      }
+      return { status: 201, payload: creationResponse(existing) };
+    }
+    if (
+      (contribution.status === "initiated" ||
+        contribution.status === "pending") &&
+      Date.now() - contribution.createdAt.getTime() > STALE_INIT_MS
+    ) {
+      await getDb().transaction(async (tx) => {
+        await tx
+          .update(contributions)
+          .set({ status: "abandoned", updatedAt: new Date() })
+          .where(
+            and(
+              eq(contributions.id, contribution.id),
+              eq(contributions.status, contribution.status),
+            ),
+          );
+        await tx
+          .update(paymentTransactions)
+          .set({ status: "abandoned", updatedAt: new Date() })
+          .where(
+            and(
+              eq(paymentTransactions.contributionId, contribution.id),
+              eq(paymentTransactions.status, contribution.status),
+            ),
+          );
+      });
+      throw badGateway(
+        "PAYMENT_INIT_FAILED",
+        "Payment could not be started. Please try again with a new attempt.",
+      );
+    }
+    if (
+      contribution.status === "failed" ||
+      contribution.status === "abandoned"
+    ) {
+      throw badGateway(
+        "PAYMENT_INIT_FAILED",
+        "Payment could not be started. Please try again with a new attempt.",
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw conflict(
+        "IDEMPOTENCY_IN_PROGRESS",
+        "A request with this Idempotency-Key is in progress, please retry",
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function createContribution(
+  req: Request,
+  slug: string,
+  clientIp: string,
+): Promise<{ status: number; payload: unknown }> {
+  // Per-IP cap first, like @fastify/rate-limit onRequest.
+  const ipCount = await countAttempt(
+    `contribute-ip:${clientIp}`,
+    3600,
+  );
+  if (ipCount > CONTRIBUTE_RATE_LIMIT_IP_PER_HOUR) throw rateLimited(3600);
+
+  const body = await readJsonBody(req);
+  const { slug: parsedSlug } = slugParams.parse({ slug });
+  const input = createContributionBody.parse(body);
+
+  if (!(await getContributionsEnabled())) {
+    throw serviceUnavailable(
+      "contributions_paused",
+      "Contributions are temporarily paused. Please try again later.",
+    );
+  }
+
+  const [campaign] = await getDb()
+    .select()
+    .from(campaigns)
+    .where(eq(campaigns.slug, parsedSlug))
+    .limit(1);
+  if (!campaign || campaign.status !== "active") {
+    throw notFound("Campaign not found");
+  }
+  if (campaign.deadline && campaign.deadline.getTime() <= Date.now()) {
+    throw conflict(
+      "CAMPAIGN_DEADLINE_PASSED",
+      "This campaign has passed its deadline and no longer accepts contributions",
+    );
+  }
+
+  if (!PAYSTACK_SECRET_KEY) {
+    throw serviceUnavailable(
+      "payments_not_configured",
+      "Payments are not configured yet. Please try again later.",
+    );
+  }
+
+  const phoneCount = await countAttempt(
+    `contribute-phone:${await sha256Hex(input.phone)}`,
+    3600,
+  );
+  if (phoneCount > CONTRIBUTE_RATE_LIMIT_PHONE_PER_HOUR) {
+    const error = new ApiError(
+      429,
+      "RATE_LIMITED",
+      "Too many contribution attempts for this phone number, please try again later",
+    );
+    error.retryAfterSeconds = 3600;
+    throw error;
+  }
+
+  const userId = await resolveOptionalUserId(req);
+
+  const headerKey = req.headers.get("idempotency-key");
+  let idempotencyKey: string;
+  if (headerKey !== null) {
+    if (headerKey.trim().length < 8 || headerKey.trim().length > 200) {
+      throw new ApiError(
+        400,
+        "BAD_REQUEST",
+        "Idempotency-Key must be between 8 and 200 characters",
+      );
+    }
+    idempotencyKey = `${campaign.id}:${headerKey.trim()}`;
+    const existing = await findByIdempotencyKey(idempotencyKey);
+    if (existing) {
+      return replayExisting(idempotencyKey, input, userId);
+    }
+  } else {
+    idempotencyKey = `auto:${crypto.randomUUID()}`;
+  }
+
+  const chargedPesewas = grossUpPesewas(input.amountPesewas);
+  const referenceBytes = new Uint8Array(16);
+  crypto.getRandomValues(referenceBytes);
+  const reference = `sl_${
+    Array.from(referenceBytes, (b) => b.toString(16).padStart(2, "0")).join("")
+  }`;
+
+  const created = await getDb().transaction(async (tx) => {
+    const [contribution] = await tx
+      .insert(contributions)
+      .values({
+        campaignId: campaign.id,
+        userId,
+        reference,
+        idempotencyKey,
+        contributorName: input.name,
+        contributorPhone: input.phone,
+        contributorEmail: input.email,
+        isAnonymous: input.anonymous,
+        message: input.message ? input.message : null,
+        amountPesewas: input.amountPesewas,
+        chargedPesewas,
+        currency: "GHS",
+        status: "initiated",
+      })
+      .onConflictDoNothing({ target: contributions.idempotencyKey })
+      .returning();
+    if (!contribution) return undefined;
+    await tx.insert(paymentTransactions).values({
+      contributionId: contribution.id,
+      provider: "paystack",
+      providerReference: reference,
+      status: "initiated",
+      chargedPesewas,
+      currency: "GHS",
+    });
+    return contribution;
+  });
+
+  if (!created) {
+    return replayExisting(idempotencyKey, input, userId);
+  }
+
+  let authorizationUrl: string;
+  try {
+    const initialized = await initializeTransaction({
+      email: input.email,
+      amountPesewas: chargedPesewas,
+      reference,
+      callbackUrl: `${PUBLIC_UI_URL.replace(/\/+$/, "")}/contribute/callback`,
+      metadata: { campaignId: campaign.id, contributionId: created.id },
+    });
+    authorizationUrl = initialized.authorizationUrl;
+    await getDb()
+      .update(paymentTransactions)
+      .set({
+        authorizationUrl,
+        rawResponse: {
+          authorization_url: initialized.authorizationUrl,
+          access_code: initialized.accessCode,
+        },
+        updatedAt: new Date(),
+      })
+      .where(eq(paymentTransactions.providerReference, reference));
+  } catch (error) {
+    console.error(JSON.stringify({
+      level: "error",
+      context: "paystack initialize failed",
+      reference,
+      message: error instanceof PaystackError
+        ? error.message
+        : "payment initialize failed",
+    }));
+    await getDb()
+      .update(contributions)
+      .set({ status: "failed", updatedAt: new Date() })
+      .where(
+        and(
+          eq(contributions.id, created.id),
+          eq(contributions.status, "initiated"),
+        ),
+      );
+    await getDb()
+      .update(paymentTransactions)
+      .set({ status: "failed", updatedAt: new Date() })
+      .where(
+        and(
+          eq(paymentTransactions.providerReference, reference),
+          eq(paymentTransactions.status, "initiated"),
+        ),
+      );
+    throw badGateway(
+      "PAYMENT_INIT_FAILED",
+      "Payment could not be started. Please try again.",
+    );
+  }
+
+  return {
+    status: 201,
+    payload: creationResponse({ contribution: created, authorizationUrl }),
+  };
+}
+
+// routes/webhooks.ts POST /webhooks/paystack. Notification, never
+// proof: credit only after server-to-server verify agrees.
+// Bad signature 401 nothing stored; duplicate byte-identical
+// delivery 200 no-op (dedupe index + status guard + ledger unique
+// index); mismatch audit + 200; transient verify 500 for retry;
+// disputes recorded, never auto-reverse; refund.* finalizes only
+// matched processing rows (maker-checker cannot be bypassed).
+const RETRYABLE_VERIFY_STATUSES = new Set([
+  "pending",
+  "ongoing",
+  "processing",
+  "queued",
+]);
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function asPesewas(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value)
+    ? value
+    : null;
+}
+
+function extractTransactionReference(
+  data: Record<string, unknown>,
+): string | null {
+  const transaction = asRecord(data.transaction);
+  const nested = transaction ? asString(transaction.reference) : null;
+  if (nested) return nested;
+  return asString(data.transaction_reference);
+}
+
+function extractReference(data: Record<string, unknown>): string | null {
+  const direct = asString(data.reference);
+  if (direct) return direct;
+  const transaction = asRecord(data.transaction);
+  const nested = transaction ? asString(transaction.reference) : null;
+  if (nested) return nested;
+  return asString(data.transaction_reference);
+}
+
+async function markWebhookProcessed(
+  webhookEventId: string,
+  processingError: string | null,
+): Promise<void> {
+  await getDb()
+    .update(webhookEvents)
+    .set({ processedAt: new Date(), processingError })
+    .where(eq(webhookEvents.id, webhookEventId));
+}
+
+async function findContributionId(
+  reference: string | null,
+): Promise<string | null> {
+  if (!reference) return null;
+  const [row] = await getDb()
+    .select({ id: contributions.id })
+    .from(contributions)
+    .where(eq(contributions.reference, reference))
+    .limit(1);
+  return row?.id ?? null;
+}
+
+function disputeOutcome(
+  data: Record<string, unknown>,
+): "resolved_won" | "resolved_lost" | null {
+  const resolution = (asString(data.resolution) ?? "").toLowerCase();
+  const status = (asString(data.status) ?? "").toLowerCase();
+  const text = `${resolution} ${status}`;
+  if (text.includes("won") || resolution === "declined") {
+    return "resolved_won";
+  }
+  if (text.includes("lost") || text.includes("accepted")) {
+    return "resolved_lost";
+  }
+  return null;
+}
+
+async function handleDispute(
+  clientIp: string,
+  eventType: string,
+  data: Record<string, unknown>,
+  reference: string | null,
+): Promise<void> {
+  const providerDisputeId = data.id === undefined || data.id === null
+    ? null
+    : String(data.id);
+  const contributionId = await findContributionId(reference);
+  const amountPesewas = asPesewas(data.refund_amount) ?? asPesewas(data.amount);
+  const reason = asString(data.reason) ?? asString(data.category) ?? null;
+  const outcome = eventType === "charge.dispute.resolve"
+    ? disputeOutcome(data)
+    : null;
+
+  if (providerDisputeId) {
+    const [existing] = await getDb()
+      .select({ id: disputes.id, status: disputes.status })
+      .from(disputes)
+      .where(eq(disputes.providerDisputeId, providerDisputeId))
+      .limit(1);
+    if (existing) {
+      if (outcome && existing.status === "open") {
+        await getDb()
+          .update(disputes)
+          .set({
+            status: outcome,
+            resolution: asString(data.resolution),
+            resolvedAt: new Date(),
+            raw: data,
+            updatedAt: new Date(),
+          })
+          .where(eq(disputes.id, existing.id));
+      }
+    } else {
+      await getDb()
+        .insert(disputes)
+        .values({
+          provider: "paystack",
+          providerDisputeId,
+          transactionReference: reference,
+          contributionId,
+          amountPesewas,
+          currency: asString(data.currency) ?? "GHS",
+          reason,
+          status: outcome ?? "open",
+          resolution: asString(data.resolution),
+          raw: data,
+          resolvedAt: outcome ? new Date() : null,
+        })
+        .onConflictDoNothing({ target: disputes.providerDisputeId });
+    }
+  } else {
+    await getDb().insert(disputes).values({
+      provider: "paystack",
+      providerDisputeId: null,
+      transactionReference: reference,
+      contributionId,
+      amountPesewas,
+      currency: asString(data.currency) ?? "GHS",
+      reason,
+      status: outcome ?? "open",
+      resolution: asString(data.resolution),
+      raw: data,
+      resolvedAt: outcome ? new Date() : null,
+    });
+  }
+
+  await writeAudit({
+    adminId: null,
+    action: eventType === "charge.dispute.resolve"
+      ? "dispute.resolved"
+      : "dispute.created",
+    entityType: "contribution",
+    entityId: contributionId ?? undefined,
+    metadata: {
+      reference,
+      providerDisputeId,
+      amountPesewas,
+      outcome: outcome ?? "open",
+    },
+    ipAddress: clientIp,
+  });
+}
+
+const REFUND_PROVIDER_STATUS_EVENTS: Record<string, string> = {
+  "refund.pending": "pending",
+  "refund.processing": "processing",
+  "refund.needs-attention": "needs-attention",
+};
+
+async function handleRefundEvent(
+  clientIp: string,
+  eventType: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const providerRefundId = data.id === undefined || data.id === null
+    ? null
+    : String(data.id);
+  const providerRefundReference = asString(data.reference);
+  const transactionReference = extractTransactionReference(data);
+  const amountPesewas = asPesewas(data.amount);
+
+  const flagAnomaly = async (
+    refundId: string | undefined,
+    reason: string,
+  ): Promise<void> => {
+    await writeAudit({
+      adminId: null,
+      action: "refund.webhook_anomaly",
+      entityType: refundId ? "refund" : "contribution",
+      entityId: refundId ??
+        (await findContributionId(transactionReference)) ??
+        undefined,
+      metadata: {
+        reason,
+        eventType,
+        reference: transactionReference,
+        providerRefundId,
+        providerRefundReference,
+        amountPesewas,
+      },
+      ipAddress: clientIp,
+    });
+  };
+
+  const identityConditions = [
+    providerRefundId
+      ? eq(refunds.providerRefundId, providerRefundId)
+      : undefined,
+    providerRefundReference
+      ? eq(refunds.providerReference, providerRefundReference)
+      : undefined,
+    providerRefundReference
+      ? eq(refunds.providerRefundReference, providerRefundReference)
+      : undefined,
+  ].filter((condition) => condition !== undefined);
+  if (identityConditions.length === 0) {
+    await flagAnomaly(undefined, "missing_provider_identity");
+    return;
+  }
+  const candidates = await getDb()
+    .select()
+    .from(refunds)
+    .where(or(...identityConditions))
+    .limit(2);
+  if (candidates.length === 0) {
+    await writeAudit({
+      adminId: null,
+      action: "refund.webhook_unmatched",
+      entityType: "contribution",
+      entityId: (await findContributionId(transactionReference)) ?? undefined,
+      metadata: {
+        reference: transactionReference,
+        providerRefundId,
+        providerRefundReference,
+        eventType,
+        amountPesewas,
+      },
+      ipAddress: clientIp,
+    });
+    return;
+  }
+  if (candidates.length > 1) {
+    await flagAnomaly(undefined, "ambiguous_provider_identity");
+    return;
+  }
+  const refund = candidates[0];
+  const identityMatches = refundIdentityMatches(
+    refund,
+    providerRefundId,
+    providerRefundReference,
+  );
+
+  const providerStatus = REFUND_PROVIDER_STATUS_EVENTS[eventType];
+  if (providerStatus) {
+    if (refund.status !== "processing" || !identityMatches) {
+      await flagAnomaly(
+        refund.id,
+        refund.status !== "processing"
+          ? `provider_status_for_${refund.status}_refund`
+          : "identity_mismatch",
+      );
+      return;
+    }
+    await recordRefundProviderStatus({
+      refundId: refund.id,
+      providerRefundId,
+      providerRefundReference,
+      providerStatus,
+      source: "webhook",
+      ipAddress: clientIp,
+    });
+    return;
+  }
+
+  if (eventType === "refund.processed") {
+    if (refund.status === "processed" && identityMatches) {
+      if (amountPesewas !== Number(refund.amountPesewas)) {
+        await flagAnomaly(refund.id, "amount_mismatch_after_processed");
+      }
+      return;
+    }
+    if (refund.status !== "processing") {
+      await flagAnomaly(refund.id, `processed_for_${refund.status}_refund`);
+      return;
+    }
+    if (!identityMatches) {
+      await flagAnomaly(refund.id, "identity_mismatch");
+      return;
+    }
+    if (amountPesewas !== Number(refund.amountPesewas)) {
+      await flagAnomaly(refund.id, "amount_mismatch");
+      return;
+    }
+    const { finalized } = await finalizeRefundProcessed({
+      refundId: refund.id,
+      providerRefundId,
+      providerRefundReference,
+      amountPesewas,
+      actorAdminId: null,
+      ipAddress: clientIp,
+      source: "webhook",
+    });
+    if (!finalized) {
+      await flagAnomaly(refund.id, "finalize_guard_refused");
+    }
+    return;
+  }
+
+  if (refund.status !== "processing") {
+    await flagAnomaly(refund.id, `failed_for_${refund.status}_refund`);
+    return;
+  }
+  if (!identityMatches) {
+    await flagAnomaly(refund.id, "identity_mismatch");
+    return;
+  }
+  if (
+    amountPesewas !== null &&
+    amountPesewas !== Number(refund.amountPesewas)
+  ) {
+    await flagAnomaly(refund.id, "amount_mismatch");
+    return;
+  }
+  await markRefundFailed({
+    refundId: refund.id,
+    failureReason: "provider_refund_failed",
+    providerRefundId,
+    providerRefundReference,
+    providerStatus: "failed",
+    actorAdminId: null,
+    ipAddress: clientIp,
+    source: "webhook",
+    metadata: { reference: transactionReference },
+  });
+}
+
+// Fastify bodyLimit default 1MiB; stream with a hard cap and keep
+// the exact bytes for HMAC.
+const MAX_WEBHOOK_BYTES = 1024 * 1024;
+
+async function readRawBody(req: Request): Promise<Uint8Array> {
+  const declared = Number(req.headers.get("content-length") ?? "0");
+  if (declared > MAX_WEBHOOK_BYTES) {
+    throw new ApiError(413, "FILE_TOO_LARGE", "Uploaded file is too large");
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (req.body) {
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_WEBHOOK_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError(413, "FILE_TOO_LARGE", "Uploaded file is too large");
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function paystackWebhook(
+  req: Request,
+  clientIp: string,
+): Promise<{ status: number; payload: unknown }> {
+  // Config/content-type/HMAC before any DB write (A4 review M3):
+  // an unauthenticated flood costs CPU only, never DB writes, and
+  // bad signatures answer 401 even if the DB is down. The counter
+  // then sheds signed floods before event storage/verify.
+  if (!PAYSTACK_SECRET_KEY) {
+    throw new ApiError(
+      503,
+      "payments_not_configured",
+      "Payments are not configured",
+    );
+  }
+
+  const mediaType = (req.headers.get("content-type") ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (mediaType !== "application/json") {
+    throw new ApiError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Unsupported media type",
+    );
+  }
+
+  const rawBody = await readRawBody(req);
+  if (
+    !(await verifyWebhookSignature(
+      rawBody,
+      req.headers.get("x-paystack-signature"),
+    ))
+  ) {
+    throw unauthorized("Invalid webhook signature");
+  }
+
+  if ((await attemptCount(`webhook-ip:${clientIp}`, 60)) >= 300) {
+    throw rateLimited(60);
+  }
+  const count = await countAttempt(`webhook-ip:${clientIp}`, 60);
+  if (count > 300) throw rateLimited(60);
+
+  let payload: { event?: unknown; data?: Record<string, unknown> };
+  try {
+    payload = JSON.parse(new TextDecoder().decode(rawBody));
+  } catch {
+    throw new ApiError(400, "BAD_REQUEST", "Malformed webhook payload");
+  }
+  const eventType = typeof payload.event === "string" ? payload.event : "";
+  const data = asRecord(payload.data) ?? {};
+  const reference = extractReference(data);
+  const hashBuffer = await crypto.subtle.digest(
+    "SHA-256",
+    rawBody as BufferSource,
+  );
+  const payloadHash = Array.from(
+    new Uint8Array(hashBuffer),
+    (b) => b.toString(16).padStart(2, "0"),
+  ).join("");
+
+  const [inserted] = await getDb()
+    .insert(webhookEvents)
+    .values({
+      provider: "paystack",
+      eventType: eventType || "unknown",
+      providerReference: reference,
+      payloadHash,
+      payload: payload as Record<string, unknown>,
+      signatureValid: true,
+    })
+    .onConflictDoNothing({
+      target: [
+        webhookEvents.provider,
+        webhookEvents.eventType,
+        webhookEvents.payloadHash,
+      ],
+    })
+    .returning({ id: webhookEvents.id });
+
+  let webhookEventId: string;
+  if (inserted) {
+    webhookEventId = inserted.id;
+  } else {
+    const [existing] = await getDb()
+      .select()
+      .from(webhookEvents)
+      .where(
+        and(
+          eq(webhookEvents.provider, "paystack"),
+          eq(webhookEvents.eventType, eventType || "unknown"),
+          eq(webhookEvents.payloadHash, payloadHash),
+        ),
+      )
+      .limit(1);
+    if (!existing) {
+      return { status: 500, payload: { received: false } };
+    }
+    const retryable = existing.processingError?.startsWith("retryable:") ??
+      false;
+    if (existing.processedAt && !retryable) {
+      return { status: 200, payload: { received: true, duplicate: true } };
+    }
+    webhookEventId = existing.id;
+  }
+
+  if (
+    eventType === "charge.dispute.create" ||
+    eventType === "charge.dispute.resolve"
+  ) {
+    await handleDispute(clientIp, eventType, data, reference);
+    await markWebhookProcessed(webhookEventId, null);
+    return { status: 200, payload: { received: true } };
+  }
+  if (
+    eventType === "refund.processed" ||
+    eventType === "refund.failed" ||
+    Object.hasOwn(REFUND_PROVIDER_STATUS_EVENTS, eventType)
+  ) {
+    await handleRefundEvent(clientIp, eventType, data);
+    await markWebhookProcessed(webhookEventId, null);
+    return { status: 200, payload: { received: true } };
+  }
+
+  if (eventType !== "charge.success" && eventType !== "charge.failed") {
+    await markWebhookProcessed(webhookEventId, null);
+    return { status: 200, payload: { received: true, ignored: true } };
+  }
+
+  if (!reference) {
+    await markWebhookProcessed(webhookEventId, "missing_reference");
+    return { status: 200, payload: { received: true, ignored: true } };
+  }
+
+  const [contribution] = await getDb()
+    .select()
+    .from(contributions)
+    .where(eq(contributions.reference, reference))
+    .limit(1);
+
+  if (!contribution) {
+    console.warn(JSON.stringify({
+      level: "warn",
+      context: "webhook for unknown reference",
+      reference,
+    }));
+    await markWebhookProcessed(webhookEventId, "unknown_reference");
+    return { status: 200, payload: { received: true, ignored: true } };
+  }
+
+  if (eventType === "charge.failed") {
+    await markContributionTerminal({
+      contributionId: contribution.id,
+      status: "failed",
+      webhookEventId,
+    });
+    return { status: 200, payload: { received: true } };
+  }
+
+  if (contribution.status === "success") {
+    await markWebhookProcessed(webhookEventId, null);
+    return { status: 200, payload: { received: true, duplicate: true } };
+  }
+  if (contribution.status === "refunded") {
+    await markWebhookProcessed(webhookEventId, "already_refunded");
+    return { status: 200, payload: { received: true, ignored: true } };
+  }
+
+  let verified: VerifyResult | null;
+  try {
+    verified = await verifyTransaction(reference);
+  } catch (error) {
+    if (error instanceof PaystackError && error.retryable) {
+      await getDb()
+        .update(webhookEvents)
+        .set({ processingError: `retryable: ${error.message}` })
+        .where(eq(webhookEvents.id, webhookEventId));
+      console.error(JSON.stringify({
+        level: "error",
+        context: "paystack verify unreachable",
+        reference,
+      }));
+      return { status: 500, payload: { received: false } };
+    }
+    verified = null;
+  }
+
+  if (verified && RETRYABLE_VERIFY_STATUSES.has(verified.status)) {
+    await getDb()
+      .update(webhookEvents)
+      .set({
+        processingError: `retryable: verify_status_${verified.status}`,
+      })
+      .where(eq(webhookEvents.id, webhookEventId));
+    console.warn(JSON.stringify({
+      level: "warn",
+      context: "paystack verify not final yet, asking for redelivery",
+      reference,
+      verifyStatus: verified.status,
+    }));
+    return { status: 500, payload: { received: false } };
+  }
+
+  const outcome = await creditVerifiedContribution({
+    contribution,
+    verified,
+    source: "webhook",
+    webhookEventId,
+    ipAddress: clientIp,
+  });
+
+  if (outcome.mismatch) {
+    return { status: 200, payload: { received: true, flagged: true } };
+  }
+  return { status: 200, payload: { received: true } };
+}
+
+// routes/refunds.ts write endpoints.
+const idParams = z.object({ id: z.uuid() });
+const reasonBody = z.object({
+  reason: z.string().trim().min(3).max(500),
+});
+
+async function createRefundRequest(
+  req: Request,
+  contributionId: string,
+  clientIp: string,
+): Promise<{ status: number; payload: unknown }> {
+  const body = await readJsonBody(req);
+  const admin = await authenticateAdmin(req);
+  const idParsed = idParams.safeParse({ id: contributionId });
+  if (!idParsed.success) throw notFound("Contribution not found");
+  const input = reasonBody.parse(body);
+
+  const [contribution] = await getDb()
+    .select()
+    .from(contributions)
+    .where(eq(contributions.id, idParsed.data.id))
+    .limit(1);
+  if (!contribution) throw notFound("Contribution not found");
+  if (contribution.status !== "success") {
+    throw conflict(
+      "CONTRIBUTION_NOT_REFUNDABLE",
+      "Only a successful contribution can be refunded",
+    );
+  }
+
+  const [existing] = await getDb()
+    .select({ id: refunds.id, status: refunds.status })
+    .from(refunds)
+    .where(
+      and(
+        eq(refunds.contributionId, contribution.id),
+        inArray(refunds.status, [
+          "pending",
+          "approved",
+          "processing",
+          "processed",
+          "failed",
+        ]),
+      ),
+    )
+    .limit(1);
+  if (existing) {
+    throw conflict(
+      "REFUND_ALREADY_EXISTS",
+      `A refund for this contribution already exists (${existing.status})`,
+    );
+  }
+
+  const [paymentTx] = await getDb()
+    .select({ id: paymentTransactions.id })
+    .from(paymentTransactions)
+    .where(eq(paymentTransactions.contributionId, contribution.id))
+    .orderBy(desc(paymentTransactions.createdAt))
+    .limit(1);
+
+  let createdId: string;
+  try {
+    const [created] = await getDb()
+      .insert(refunds)
+      .values({
+        contributionId: contribution.id,
+        paymentTransactionId: paymentTx?.id ?? null,
+        amountPesewas: Number(contribution.chargedPesewas),
+        providerReference: generateRefundReference(),
+        status: "pending",
+        reason: input.reason,
+        initiatedByAdminId: admin.id,
+      })
+      .returning({ id: refunds.id });
+    if (!created) throw new Error("refund insert returned no row");
+    createdId = created.id;
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw conflict(
+        "REFUND_ALREADY_EXISTS",
+        "A refund for this contribution already exists",
+      );
+    }
+    throw error;
+  }
+
+  await writeAudit({
+    adminId: admin.id,
+    action: "refund.requested",
+    entityType: "refund",
+    entityId: createdId,
+    metadata: {
+      reference: contribution.reference,
+      amountPesewas: Number(contribution.chargedPesewas),
+      reason: input.reason,
+    },
+    ipAddress: clientIp,
+  });
+
+  return {
+    status: 201,
+    payload: { refundRequest: await getRefundResponse(createdId) },
+  };
+}
+
+async function approveRefundRequest(
+  req: Request,
+  refundIdParam: string,
+  clientIp: string,
+): Promise<{ status: number; payload: unknown }> {
+  await readJsonBody(req);
+  const admin = await authenticateAdmin(req);
+  const idParsed = idParams.safeParse({ id: refundIdParam });
+  if (!idParsed.success) throw notFound("Refund request not found");
+  const refundId = idParsed.data.id;
+  const approverId = admin.id;
+
+  const [refund] = await getDb()
+    .select()
+    .from(refunds)
+    .where(eq(refunds.id, refundId))
+    .limit(1);
+  if (!refund) throw notFound("Refund request not found");
+
+  if (refund.initiatedByAdminId === approverId) {
+    throw new ApiError(
+      403,
+      "MAKER_CHECKER_VIOLATION",
+      "The admin who requested a refund cannot approve it; a second admin must approve",
+    );
+  }
+  if (refund.status === "processed") {
+    return {
+      status: 200,
+      payload: { refundRequest: await getRefundResponse(refundId) },
+    };
+  }
+  if (refund.status === "rejected") {
+    throw conflict(
+      "REFUND_REJECTED",
+      "This refund request was rejected and cannot be approved",
+    );
+  }
+  if (!PAYSTACK_SECRET_KEY) {
+    throw serviceUnavailable(
+      "payments_not_configured",
+      "Payments are not configured yet. Please try again later.",
+    );
+  }
+
+  const refundReference = refund.providerReference ?? generateRefundReference();
+  const [claimed] = await getDb()
+    .update(refunds)
+    .set({
+      status: "processing",
+      approvedByAdminId: approverId,
+      decidedAt: new Date(),
+      failureReason: null,
+      providerReference: refundReference,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(refunds.id, refundId),
+        inArray(refunds.status, ["pending", "failed"]),
+      ),
+    )
+    .returning({ id: refunds.id });
+  if (!claimed) {
+    const current = await getRefundResponse(refundId);
+    if (current?.status === "processed") {
+      return { status: 200, payload: { refundRequest: current } };
+    }
+    throw conflict(
+      "REFUND_IN_PROGRESS",
+      "This refund is already being processed",
+    );
+  }
+
+  await writeAudit({
+    adminId: approverId,
+    action: "refund.approved",
+    entityType: "refund",
+    entityId: refundId,
+    metadata: { amountPesewas: Number(refund.amountPesewas) },
+    ipAddress: clientIp,
+  });
+
+  const [contribution] = await getDb()
+    .select()
+    .from(contributions)
+    .where(eq(contributions.id, refund.contributionId))
+    .limit(1);
+  if (!contribution || contribution.status !== "success") {
+    // Guarded claim-back (A4 review M1): a concurrent
+    // refund.processed webhook/sweeper may have finalized this
+    // refund while we read the contribution. Only a still-
+    // processing row may move to failed; a finalized row returns
+    // the idempotent processed response, never processed->failed.
+    const [failedRow] = await getDb()
+      .update(refunds)
+      .set({
+        status: "failed",
+        failureReason: "contribution_not_success",
+        updatedAt: new Date(),
+      })
+      .where(
+        and(eq(refunds.id, refundId), eq(refunds.status, "processing")),
+      )
+      .returning({ id: refunds.id });
+    if (!failedRow) {
+      const current = await getRefundResponse(refundId);
+      if (current?.status === "processed") {
+        return { status: 200, payload: { refundRequest: current } };
+      }
+      throw conflict(
+        "REFUND_IN_PROGRESS",
+        "This refund is already being processed",
+      );
+    }
+    throw conflict(
+      "CONTRIBUTION_NOT_REFUNDABLE",
+      "This contribution is no longer in a refundable state",
+    );
+  }
+
+  const refundAmountPesewas = Number(refund.amountPesewas);
+  const [paymentTx] = await getDb()
+    .select({ providerFeePesewas: paymentTransactions.providerFeePesewas })
+    .from(paymentTransactions)
+    .where(eq(paymentTransactions.contributionId, contribution.id))
+    .orderBy(desc(paymentTransactions.createdAt))
+    .limit(1);
+  const feeKeptPesewas = paymentTx?.providerFeePesewas === null ||
+      paymentTx?.providerFeePesewas === undefined
+    ? Number(contribution.chargedPesewas) -
+      Number(contribution.amountPesewas)
+    : Number(paymentTx.providerFeePesewas);
+
+  const adoptProviderState = async (
+    // deno-lint-ignore no-explicit-any
+    result: any,
+    source: "approve" | "provider_fetch",
+  ): Promise<"queued" | "finalized" | "failed"> => {
+    if (
+      result.transactionReference !== null &&
+      result.transactionReference !== contribution.reference
+    ) {
+      await markRefundFailed({
+        refundId,
+        failureReason: "provider_transaction_mismatch",
+        providerRefundId: result.providerRefundId,
+        providerRefundReference: result.providerRefundReference,
+        providerStatus: result.status || null,
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+        source,
+        metadata: { reference: contribution.reference },
+      });
+      return "failed";
+    }
+    if (result.amountPesewas !== refundAmountPesewas) {
+      await markRefundFailed({
+        refundId,
+        failureReason: "provider_amount_mismatch",
+        providerRefundId: result.providerRefundId,
+        providerRefundReference: result.providerRefundReference,
+        providerStatus: result.status || null,
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+        source,
+        metadata: {
+          reference: contribution.reference,
+          expectedAmountPesewas: refundAmountPesewas,
+          providerAmountPesewas: result.amountPesewas,
+        },
+      });
+      console.error(JSON.stringify({
+        level: "error",
+        context: "paystack refund amount mismatch",
+        reference: contribution.reference,
+        refundId,
+      }));
+      return "failed";
+    }
+    if (result.status === "failed") {
+      await markRefundFailed({
+        refundId,
+        failureReason: "provider_refund_failed",
+        providerRefundId: result.providerRefundId,
+        providerRefundReference: result.providerRefundReference,
+        providerStatus: "failed",
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+        source,
+        metadata: { reference: contribution.reference },
+      });
+      return "failed";
+    }
+    if (result.status === "processed" && source === "provider_fetch") {
+      const { finalized } = await finalizeRefundProcessed({
+        refundId,
+        providerRefundId: result.providerRefundId,
+        providerRefundReference: result.providerRefundReference ??
+          refundReference,
+        amountPesewas: result.amountPesewas,
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+        source: "provider_fetch",
+      });
+      if (finalized) return "finalized";
+      await recordRefundQueued({
+        refundId,
+        providerRefundId: result.providerRefundId,
+        providerRefundReference: result.providerRefundReference,
+        providerStatus: result.status,
+        feeKeptPesewas,
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+      });
+      return "queued";
+    }
+    await recordRefundQueued({
+      refundId,
+      providerRefundId: result.providerRefundId,
+      providerRefundReference: result.providerRefundReference,
+      providerStatus: result.status || "pending",
+      feeKeptPesewas,
+      actorAdminId: approverId,
+      ipAddress: clientIp,
+    });
+    return "queued";
+  };
+
+  let outcome: "queued" | "finalized" | "failed";
+  try {
+    const providerResult = await createRefund({
+      reference: contribution.reference,
+      refundReference,
+      amountPesewas: refundAmountPesewas,
+    });
+    outcome = await adoptProviderState(providerResult, "approve");
+  } catch (error) {
+    if (error instanceof PaystackError && error.status === 409) {
+      try {
+        const existing = await fetchRefund(refundReference);
+        outcome = await adoptProviderState(existing, "provider_fetch");
+      } catch {
+        await writeAudit({
+          adminId: approverId,
+          action: "refund.provider_ambiguous",
+          entityType: "refund",
+          entityId: refundId,
+          metadata: {
+            reference: contribution.reference,
+            refundReference,
+            reason: "duplicate_409_fetch_failed",
+          },
+          ipAddress: clientIp,
+        });
+        return {
+          status: 200,
+          payload: { refundRequest: await getRefundResponse(refundId) },
+        };
+      }
+    } else if (error instanceof PaystackError && error.retryable) {
+      await writeAudit({
+        adminId: approverId,
+        action: "refund.provider_ambiguous",
+        entityType: "refund",
+        entityId: refundId,
+        metadata: {
+          reference: contribution.reference,
+          refundReference,
+          reason: "provider_call_ambiguous",
+        },
+        ipAddress: clientIp,
+      });
+      console.error(JSON.stringify({
+        level: "error",
+        context:
+          "paystack refund outcome ambiguous, left processing for sweeper",
+        reference: contribution.reference,
+        refundId,
+      }));
+      return {
+        status: 200,
+        payload: { refundRequest: await getRefundResponse(refundId) },
+      };
+    } else {
+      const failureReason = error instanceof PaystackError
+        ? error.message
+        : "refund provider call failed";
+      await markRefundFailed({
+        refundId,
+        failureReason,
+        actorAdminId: approverId,
+        ipAddress: clientIp,
+        source: "approve",
+        metadata: { reference: contribution.reference },
+      });
+      console.error(JSON.stringify({
+        level: "error",
+        context: "paystack refund failed",
+        reference: contribution.reference,
+        refundId,
+      }));
+      throw badGateway(
+        "REFUND_PROVIDER_FAILED",
+        "The refund could not be processed by the payment provider. It can be retried.",
+      );
+    }
+  }
+
+  if (outcome === "failed") {
+    throw badGateway(
+      "REFUND_PROVIDER_FAILED",
+      "The refund could not be processed by the payment provider. It can be retried.",
+    );
+  }
+  return {
+    status: 200,
+    payload: { refundRequest: await getRefundResponse(refundId) },
+  };
+}
+
+async function rejectRefundRequest(
+  req: Request,
+  refundIdParam: string,
+  clientIp: string,
+): Promise<{ status: number; payload: unknown }> {
+  const body = await readJsonBody(req);
+  const admin = await authenticateAdmin(req);
+  const idParsed = idParams.safeParse({ id: refundIdParam });
+  if (!idParsed.success) throw notFound("Refund request not found");
+  const input = reasonBody.parse(body);
+
+  const [updated] = await getDb()
+    .update(refunds)
+    .set({
+      status: "rejected",
+      rejectReason: input.reason,
+      rejectedByAdminId: admin.id,
+      decidedAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(refunds.id, idParsed.data.id),
+        eq(refunds.status, "pending"),
+      ),
+    )
+    .returning({ id: refunds.id });
+  if (!updated) {
+    const [existing] = await getDb()
+      .select({ status: refunds.status })
+      .from(refunds)
+      .where(eq(refunds.id, idParsed.data.id))
+      .limit(1);
+    if (!existing) throw notFound("Refund request not found");
+    throw conflict(
+      "REFUND_NOT_PENDING",
+      `Only a pending refund request can be rejected (current: ${existing.status})`,
+    );
+  }
+
+  await writeAudit({
+    adminId: admin.id,
+    action: "refund.rejected",
+    entityType: "refund",
+    entityId: updated.id,
+    metadata: { reason: input.reason },
+    ipAddress: clientIp,
+  });
+
+  return {
+    status: 200,
+    payload: { refundRequest: await getRefundResponse(updated.id) },
+  };
+}
+
 // ------------------------------------------------------------- router
 
 // Login bodies are tiny; cap well under Fastify's 1MiB bodyLimit
@@ -2076,7 +4688,8 @@ function corsHeaders(req: Request): Record<string, string> {
     "Access-Control-Allow-Methods": "GET,HEAD,PUT,PATCH,POST,DELETE",
     // The UI calls server-side; x-sl-ui-secret must never be sent
     // from a browser, so it is not advertised in preflight.
-    "Access-Control-Allow-Headers": "Authorization,Content-Type",
+    "Access-Control-Allow-Headers":
+      "Authorization,Content-Type,Idempotency-Key",
     Vary: "Origin",
   };
 }
@@ -2189,6 +4802,64 @@ Deno.serve(async (req: Request): Promise<Response> => {
         ? await adminLogin(req, clientIp)
         : await userLogin(req);
       return json(req, 200, payload, { "Cache-Control": "no-store" });
+    }
+
+    if (req.method === "POST") {
+      if (configProblems.length > 0) {
+        console.error(JSON.stringify({
+          level: "error",
+          context: "invalid function configuration",
+          problems: configProblems,
+        }));
+        return json(
+          req,
+          500,
+          errorBody(
+            "INTERNAL_ERROR",
+            "Something went wrong. Please try again.",
+          ),
+        );
+      }
+      const seg = path.split("/").slice(1).map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          throw new ApiError(400, "BAD_REQUEST", "Malformed request");
+        }
+      });
+      const hasEmptySegment = seg.some((s) => s === "");
+      if (!hasEmptySegment) {
+        const clientIp = await resolveClientIp(req);
+        let result: { status: number; payload: unknown } | undefined;
+        if (
+          seg.length === 3 && seg[0] === "campaigns" &&
+          seg[2] === "contributions"
+        ) {
+          result = await createContribution(req, seg[1], clientIp);
+        } else if (path === "/webhooks/paystack") {
+          result = await paystackWebhook(req, resolvePlatformIp(req));
+        } else if (
+          seg.length === 4 && seg[0] === "admin" &&
+          seg[1] === "contributions" && seg[3] === "refund-requests"
+        ) {
+          result = await createRefundRequest(req, seg[2], clientIp);
+        } else if (
+          seg.length === 4 && seg[0] === "admin" &&
+          seg[1] === "refund-requests" && seg[3] === "approve"
+        ) {
+          result = await approveRefundRequest(req, seg[2], clientIp);
+        } else if (
+          seg.length === 4 && seg[0] === "admin" &&
+          seg[1] === "refund-requests" && seg[3] === "reject"
+        ) {
+          result = await rejectRefundRequest(req, seg[2], clientIp);
+        }
+        if (result) {
+          return json(req, result.status, result.payload, {
+            "Cache-Control": "no-store",
+          });
+        }
+      }
     }
 
     if (req.method === "GET" || req.method === "HEAD") {

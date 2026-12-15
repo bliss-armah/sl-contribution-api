@@ -554,7 +554,7 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
         if (
           eventType === 'refund.processed' ||
           eventType === 'refund.failed' ||
-          eventType in REFUND_PROVIDER_STATUS_EVENTS
+          Object.hasOwn(REFUND_PROVIDER_STATUS_EVENTS, eventType)
         ) {
           await handleRefundEvent(request, eventType, data);
           await markWebhookProcessed(webhookEventId, null);

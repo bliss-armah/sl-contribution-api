@@ -416,6 +416,14 @@ export async function finalizeRefundProcessed(input: {
       .where(eq(contributions.id, refund.contributionId))
       .limit(1);
     if (!contribution) return { finalized: false };
+    // Never book a reversal against a contribution that was not
+    // credited (A4 review M1 related).
+    if (
+      contribution.status !== 'success' &&
+      contribution.status !== 'refunded'
+    ) {
+      return { finalized: false };
+    }
 
     const [paymentTx] = await tx
       .select()
